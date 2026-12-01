@@ -89,7 +89,9 @@ pub const PURPOSE: &str = "storage";
 
 pub const POSTGRES_GENERAL_MAX_CONNECTIONS: u32 = 42;
 const POSTGRES_GENERAL_MIN_CONNECTIONS: u32 = 8;
-pub const POSTGRES_CRITICAL_MAX_CONNECTIONS: u32 = 8;
+/// Inbox transitions, outbox receipts and update materialization each wait for a
+/// WAL flush; with slow storage 8 slots starved claims for 3 s at a time.
+pub const POSTGRES_CRITICAL_MAX_CONNECTIONS: u32 = 16;
 const POSTGRES_CRITICAL_MIN_CONNECTIONS: u32 = 2;
 const POSTGRES_MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(45 * 60);
 /// Max wait for a pooled connection before the caller gets an error instead of
@@ -9613,13 +9615,13 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
 
     #[test]
-    fn postgres_capacity_reserves_critical_slots_without_increasing_total() {
+    fn postgres_capacity_reserves_critical_slots_beside_general_pool() {
         assert_eq!(
             super::POSTGRES_GENERAL_MAX_CONNECTIONS + super::POSTGRES_CRITICAL_MAX_CONNECTIONS,
-            50
+            58
         );
         assert_eq!(super::POSTGRES_GENERAL_MAX_CONNECTIONS, 42);
-        assert_eq!(super::POSTGRES_CRITICAL_MAX_CONNECTIONS, 8);
+        assert_eq!(super::POSTGRES_CRITICAL_MAX_CONNECTIONS, 16);
     }
 
     #[tokio::test]
