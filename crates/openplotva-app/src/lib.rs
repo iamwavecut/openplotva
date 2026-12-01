@@ -5934,7 +5934,7 @@ mod tests {
 
     #[test]
     fn durable_update_consumer_caps_backlog_fanout() {
-        assert_eq!(super::durable_update_consumer_worker_limit(96), 24);
+        assert_eq!(super::durable_update_consumer_worker_limit(96), 48);
     }
 
     #[test]
