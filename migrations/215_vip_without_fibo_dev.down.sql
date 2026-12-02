@@ -11,12 +11,14 @@ WHERE key = 'image_generation_fibo'
   AND EXISTS (
       SELECT 1 FROM workflow_assignments
       WHERE workflow_key = 'image_generation_fibo'
-        AND inference_overrides ? 'disabled_by_vip_two_pictures_v1'
+        AND (inference_overrides ->> 'vip_two_pictures_v1_workflow_enabled')::BOOLEAN
   );
 
 UPDATE workflow_assignments
 SET enabled = TRUE,
-    inference_overrides = inference_overrides - 'disabled_by_vip_two_pictures_v1'
+    inference_overrides = inference_overrides
+        - 'disabled_by_vip_two_pictures_v1'
+        - 'vip_two_pictures_v1_workflow_enabled'
 WHERE inference_overrides ? 'disabled_by_vip_two_pictures_v1';
 
 UPDATE workflow_assignments

@@ -60,19 +60,23 @@ WHERE assignment.provider_model_id = models.dev_id
 
 UPDATE workflow_assignments AS assignment
 SET enabled = FALSE,
-    inference_overrides = assignment.inference_overrides
-        || '{"disabled_by_vip_two_pictures_v1": true}'::jsonb
-FROM vip_two_pictures
-WHERE assignment.workflow_key = 'image_generation_fibo'
+    inference_overrides = assignment.inference_overrides || jsonb_build_object(
+        'disabled_by_vip_two_pictures_v1', TRUE,
+        'vip_two_pictures_v1_workflow_enabled', workflow.enabled
+    )
+FROM vip_two_pictures, workflows AS workflow
+WHERE workflow.key = assignment.workflow_key
+  AND assignment.workflow_key = 'image_generation_fibo'
   AND assignment.enabled;
 
 UPDATE workflows
 SET enabled = FALSE
 WHERE key = 'image_generation_fibo'
+  AND enabled
   AND EXISTS (
       SELECT 1 FROM workflow_assignments
       WHERE workflow_key = 'image_generation_fibo'
-        AND inference_overrides ? 'disabled_by_vip_two_pictures_v1'
+        AND (inference_overrides ->> 'vip_two_pictures_v1_workflow_enabled')::BOOLEAN
   );
 
 UPDATE provider_models AS model
