@@ -1,6 +1,6 @@
 -- VIP draws drop their third picture, and aifarm-draw no longer serves Fibo 2.0 Dev
--- (`fibo_generate`). Krea 2 and MOSS-Image become each other's fallback in every
--- text-to-image workflow that fell back to Fibo 2.0 Dev; `image_generation_fibo` and
+-- (`fibo_generate`). Every text-to-image fallback on Fibo 2.0 Dev moves to MOSS-Image,
+-- or to Krea 2 where the workflow already routes to MOSS-Image; `image_generation_fibo` and
 -- the Fibo 2.0 Dev model are disabled. Fibo 2.0 Edit Turbo keeps the edits. Nothing
 -- changes unless the Krea 2, MOSS-Image and Fibo 2.0 Dev models exist. Every switched
 -- row records its previous model and every disabled row carries a marker, so the down
@@ -41,11 +41,11 @@ DELETE FROM vip_two_pictures WHERE krea2_id IS NULL OR moss_id IS NULL OR dev_id
 UPDATE workflow_assignments AS assignment
 SET provider_model_id = CASE
         WHEN EXISTS (
-            SELECT 1 FROM workflow_assignments AS primary_assignment
-            WHERE primary_assignment.workflow_key = assignment.workflow_key
-              AND primary_assignment.role = 'primary'
-              AND primary_assignment.enabled
-              AND primary_assignment.provider_model_id = models.moss_id
+            SELECT 1 FROM workflow_assignments AS other
+            WHERE other.workflow_key = assignment.workflow_key
+              AND other.id <> assignment.id
+              AND other.enabled
+              AND other.provider_model_id = models.moss_id
         ) THEN models.krea2_id
         ELSE models.moss_id
     END,
