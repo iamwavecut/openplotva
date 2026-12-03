@@ -4438,6 +4438,7 @@ async fn start_runtime_workers(
                     image_jobs::AifarmDrawApiConfig {
                         endpoint_name: image_jobs::AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME
                             .to_owned(),
+                        timeout: image_jobs::AIFARM_DRAW_API_VIDEO_TIMEOUT,
                         ..image_jobs::aifarm_draw_api_config_from_app_config(config)
                     },
                 ),
