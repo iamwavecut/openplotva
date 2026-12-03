@@ -2208,10 +2208,16 @@ fn bang_generation_command(word: &str) -> Option<GenerationCommand> {
     }
 }
 
-/// A command with nothing to generate: no text after it, no reply and no attached media.
+/// A command with nothing to generate: no text after it, no reply and no attached media. In a
+/// forum topic every message replies to the topic's first message, which is not a subject.
 fn command_subject_missing(message: &carapax::types::Message, rest_text: &str) -> bool {
+    let replies = match &message.reply_to {
+        Some(TelegramReplyTo::Message(reply)) => message.message_thread_id != Some(reply.id),
+        Some(_) => true,
+        None => false,
+    };
     rest_text.trim().is_empty()
-        && message.reply_to.is_none()
+        && !replies
         && openplotva_updates::collect_media_attachments(Some(message), &[]).is_empty()
 }
 
@@ -7167,6 +7173,20 @@ mod tests {
             }
         }))?;
         assert!(!command_subject_missing(&reply, ""));
+        let topic_root = message(json!({
+            "text": "/video",
+            "message_thread_id": 70,
+            "reply_to_message": {
+                "message_id": 70,
+                "date": 1_709_999_000,
+                "chat": {"id": 42, "type": "private", "first_name": "Ada"},
+                "text": "Видео"
+            }
+        }))?;
+        assert!(
+            command_subject_missing(&topic_root, ""),
+            "the topic's first message is not a subject"
+        );
         let photo = message(json!({
             "caption": "/video",
             "photo": [{"file_id": "f", "file_unique_id": "u", "width": 64, "height": 64}]

@@ -12,8 +12,7 @@ pub const MOVIE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_optimizer";
 pub const VIDEO_OPTIMIZER_TOOL_NAME: &str = "optimize_video_prompt";
 
 /// Frame of a video with sound. FastFrames renders landscape only.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VideoOrientation {
     #[default]
     Landscape,
