@@ -85,6 +85,9 @@ pub const AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME: &str = "h3video_generate";
 pub const AIFARM_DRAW_API_DEFAULT_BASE_URL: &str = "http://127.0.0.1:50051";
 pub const AIFARM_DRAW_API_DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(5 * 60);
 pub const AIFARM_DRAW_API_DEFAULT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(1);
+/// Farm deadline of one clip. A ten-second video renders in up to 140 s at 4 steps, after
+/// draw-api has waited up to 240 s for the GPU, and then crosses the slow farm link.
+pub const AIFARM_DRAW_API_VIDEO_TIMEOUT: StdDuration = StdDuration::from_secs(7 * 60);
 /// How long the farm may hold a draw submit for a free slot before answering
 /// 429 instead of queueing it. draw-api runs one job at a time, so a queued job
 /// abandoned by our inference watchdog would still burn the slot later; waiting
