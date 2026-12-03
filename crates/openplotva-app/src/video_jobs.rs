@@ -288,6 +288,7 @@ where
         delivery: VideoDelivery,
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>> {
         Box::pin(async move {
+            let uploaded_bytes = delivery.video.bytes.len();
             let sent = if delivery.sound {
                 let method = video_method(&delivery)?;
                 crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
@@ -297,11 +298,35 @@ where
                 crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
                     .await
             };
-            sent.map_err(|error| format!("send video: {error}"))?
-                .map(|message| i32::try_from(message.id).ok())
-                .map_err(|error| format!("send video: {error}"))
+            let message = sent
+                .map_err(|error| format!("send video: {error}"))?
+                .map_err(|error| format!("send video: {error}"))?;
+            log_stored_clip(&message, uploaded_bytes);
+            Ok(i32::try_from(message.id).ok())
         })
     }
+}
+
+/// What Telegram stored for an upload: the same size means it kept the file as sent, and
+/// `qualities` counts the versions it transcoded besides the original.
+fn log_stored_clip(message: &carapax::types::Message, uploaded_bytes: usize) {
+    let (kind, stored_bytes, qualities) = match &message.data {
+        carapax::types::MessageData::Video(video) => (
+            "video",
+            video.data.file_size,
+            video.data.qualities.as_ref().map_or(0, Vec::len),
+        ),
+        carapax::types::MessageData::Animation(animation) => ("animation", animation.file_size, 0),
+        _ => return,
+    };
+    tracing::info!(
+        message_id = message.id,
+        kind,
+        uploaded_bytes,
+        stored_bytes,
+        qualities,
+        "Telegram stored the clip"
+    );
 }
 
 fn upload_request(delivery: &VideoDelivery) -> UploadMessageRequest {
