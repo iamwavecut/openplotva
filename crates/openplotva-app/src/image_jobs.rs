@@ -779,12 +779,18 @@ pub struct DrawApiVideo {
 }
 
 /// Options of a MiniMax-H3 render; `None` keeps the farm's default (2 steps, 480p landscape,
-/// text only).
+/// five seconds, text only).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DrawApiVideoOptions<'a> {
     /// Sampling steps: 2 or 4.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<u8>,
+    /// "480p" or "576p".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<&'static str>,
+    /// Clip length; the farm rounds it up to the model's frame grid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u8>,
     /// "landscape" or "portrait"; without it a first picture sets the frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<&'static str>,
@@ -9068,6 +9074,8 @@ mod tests {
                 "prompt": "rain",
                 "format": "mp4",
                 "steps": 4,
+                "size": "480p",
+                "seconds": 10,
                 "orientation": "portrait",
                 "image_b64": "data:image/jpeg;base64,Zmlyc3Q="
             })

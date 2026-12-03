@@ -984,8 +984,9 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         name: STEP_MAKE_MOVIE,
-        summary: "Generate a five-second video from a text description: with sound (speech, \
-                  effects, music) for VIP users, a silent GIF-like clip for other users.",
+        summary: "Generate a video from a text description: ten seconds with sound (speech, \
+                  effects, music) for VIP users, a five-second silent GIF-like clip for other \
+                  users.",
         when_to_use: "Use when the latest user message asks for a video, clip, short film, \
                       animation or moving picture (видео, ролик, клип, фильм, анимация, \
                       сгенерируй видео) and does not ask for a GIF. Call it for every user: the \
