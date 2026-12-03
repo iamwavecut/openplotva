@@ -519,6 +519,15 @@ pub struct VideoGenJobParams {
     pub steps: u8,
     /// Frame of a video with sound: "portrait", or empty for the farm's landscape default.
     pub orientation: String,
+    /// Pictures a video with sound starts from and, with two, ends on.
+    pub frames: Vec<VideoFrameRef>,
+}
+
+/// A Telegram picture a video starts from or ends on.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VideoFrameRef {
+    pub file_id: String,
+    pub file_unique_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2855,6 +2864,7 @@ const VIDEO_JOB_CAPTION_META_KEY: &str = "caption";
 const VIDEO_JOB_SOUND_META_KEY: &str = "sound";
 const VIDEO_JOB_STEPS_META_KEY: &str = "steps";
 const VIDEO_JOB_ORIENTATION_META_KEY: &str = "orientation";
+const VIDEO_JOB_FRAMES_META_KEY: &str = "frames";
 
 #[must_use]
 pub fn new_video_gen_job_at(
@@ -2906,6 +2916,10 @@ fn video_job_meta(params: &VideoGenJobParams) -> serde_json::Value {
     }
     if !params.orientation.is_empty() {
         meta[VIDEO_JOB_ORIENTATION_META_KEY] = serde_json::Value::from(params.orientation.as_str());
+    }
+    if !params.frames.is_empty() {
+        meta[VIDEO_JOB_FRAMES_META_KEY] =
+            serde_json::to_value(&params.frames).unwrap_or(serde_json::Value::Null);
     }
     meta
 }
@@ -2978,6 +2992,12 @@ pub fn video_gen_job_params_from_payload(
             .and_then(|steps| u8::try_from(steps).ok())
             .unwrap_or(0),
         orientation: meta_text(VIDEO_JOB_ORIENTATION_META_KEY),
+        frames: clip
+            .meta
+            .get(VIDEO_JOB_FRAMES_META_KEY)
+            .cloned()
+            .and_then(|frames| serde_json::from_value(frames).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -3937,9 +3957,9 @@ mod tests {
         STUCK_JOB_ERROR_MESSAGE, StatelessJobItem, TASK_QUEUE_SNAPSHOT_FORMAT, TEXT_QUEUE_NAME,
         TaskQueueError, TaskQueueJobEvent, TaskQueueJobMessageParams, TaskQueueRecord,
         TaskQueueSchedule, TaskQueueScheduleDisposition, TaskQueueWalRecord, TaskQueueWalSink,
-        VideoGenJobParams, accelerator_effective_priority, asr_job_params_from_stateless_job,
-        decode_task_queue_snapshot, encode_task_queue_snapshot, fallback_queue_time_estimate,
-        format_duration_ru, image_edit_job_params_from_stateless_job,
+        VideoFrameRef, VideoGenJobParams, accelerator_effective_priority,
+        asr_job_params_from_stateless_job, decode_task_queue_snapshot, encode_task_queue_snapshot,
+        fallback_queue_time_estimate, format_duration_ru, image_edit_job_params_from_stateless_job,
         image_gen_job_params_from_stateless_job, music_gen_job_params_from_stateless_job,
         new_agent_job_at, new_asr_job_at, new_control_job_at, new_dialog_job_at,
         new_image_edit_job_at, new_image_gen_job_at, new_memory_consolidation_job_at,
@@ -5123,6 +5143,16 @@ mod tests {
             sound: true,
             steps: 4,
             orientation: "portrait".to_owned(),
+            frames: vec![
+                VideoFrameRef {
+                    file_id: "first-file".to_owned(),
+                    file_unique_id: "first".to_owned(),
+                },
+                VideoFrameRef {
+                    file_id: "last-file".to_owned(),
+                    file_unique_id: "last".to_owned(),
+                },
+            ],
             ..VideoGenJobParams::default()
         };
         let movie = new_video_gen_job_at(params.clone(), now);
@@ -5136,6 +5166,7 @@ mod tests {
                 sound: false,
                 steps: 0,
                 orientation: String::new(),
+                frames: Vec::new(),
                 ..params
             },
             now,

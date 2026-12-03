@@ -2424,10 +2424,10 @@ where
         }
         let messages = match self.client.prompt_store() {
             Some(prompts) => openplotva_media::video::render_video_optimizer_messages_with(
-                prompts, request, brief, target,
+                prompts, request, brief, &target,
             )?,
             None => {
-                openplotva_media::video::render_video_optimizer_messages(request, brief, target)?
+                openplotva_media::video::render_video_optimizer_messages(request, brief, &target)?
             }
         }
         .into_iter()

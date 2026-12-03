@@ -778,15 +778,22 @@ pub struct DrawApiVideo {
     pub fps: i64,
 }
 
-/// Options of a MiniMax-H3 render; `None` keeps the farm's default (2 steps, 480p landscape).
+/// Options of a MiniMax-H3 render; `None` keeps the farm's default (2 steps, 480p landscape,
+/// text only).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct DrawApiVideoOptions {
+pub struct DrawApiVideoOptions<'a> {
     /// Sampling steps: 2 or 4.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<u8>,
-    /// "landscape" or "portrait".
+    /// "landscape" or "portrait"; without it a first picture sets the frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<&'static str>,
+    /// Data URL of the picture the video starts from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_b64: Option<&'a str>,
+    /// Data URL of the picture the video ends on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_image_b64: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -794,7 +801,7 @@ struct DrawApiVideoRequest<'a> {
     prompt: &'a str,
     format: &'a str,
     #[serde(flatten)]
-    options: DrawApiVideoOptions,
+    options: DrawApiVideoOptions<'a>,
 }
 
 /// AIFarm draw-api image generator.
@@ -956,7 +963,7 @@ where
         &self,
         endpoint: &str,
         prompt: &str,
-        options: DrawApiVideoOptions,
+        options: DrawApiVideoOptions<'_>,
         job_id: &str,
     ) -> Result<DrawApiVideo, ImageGenerationError> {
         let prompt = prompt.trim();
@@ -8916,7 +8923,7 @@ mod tests {
                     "rain",
                     DrawApiVideoOptions {
                         steps: Some(4),
-                        orientation: None,
+                        ..DrawApiVideoOptions::default()
                     },
                     "video-78"
                 )
@@ -9004,7 +9011,7 @@ mod tests {
             &generator,
             "rain",
             77,
-            crate::video_jobs::VideoRender::default(),
+            &crate::video_jobs::VideoRender::default(),
         )
         .await
         .expect("the second submission renders the clip");
@@ -9035,10 +9042,12 @@ mod tests {
             &generator,
             "rain",
             78,
-            crate::video_jobs::VideoRender {
+            &crate::video_jobs::VideoRender {
                 sound: true,
                 steps: 4,
-                orientation: openplotva_media::video::VideoOrientation::Portrait,
+                orientation: Some(openplotva_media::video::VideoOrientation::Portrait),
+                first_frame: Some("data:image/jpeg;base64,Zmlyc3Q=".to_owned()),
+                last_frame: None,
             },
         )
         .await
@@ -9055,7 +9064,13 @@ mod tests {
         let body = decode_discovery_body(&job.invocation.body).expect("video body");
         assert_eq!(
             serde_json::from_slice::<Value>(&body).expect("video request"),
-            json!({"prompt": "rain", "format": "mp4", "steps": 4, "orientation": "portrait"})
+            json!({
+                "prompt": "rain",
+                "format": "mp4",
+                "steps": 4,
+                "orientation": "portrait",
+                "image_b64": "data:image/jpeg;base64,Zmlyc3Q="
+            })
         );
     }
 
@@ -9094,7 +9109,7 @@ mod tests {
             &generator,
             "rain",
             79,
-            crate::video_jobs::VideoRender {
+            &crate::video_jobs::VideoRender {
                 sound: true,
                 ..crate::video_jobs::VideoRender::default()
             },
@@ -9128,7 +9143,7 @@ mod tests {
             &generator,
             "rain",
             80,
-            crate::video_jobs::VideoRender::default(),
+            &crate::video_jobs::VideoRender::default(),
         )
         .await
         .expect_err("an unknown job fails the clip");
