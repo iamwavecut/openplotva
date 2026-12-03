@@ -163,7 +163,7 @@ pub fn video_optimizer_schema(sound: bool) -> Value {
                 "nsfw_result": { "type": "string", "enum": ["safe", "adult", "forbidden"] },
                 "prompt": {
                     "type": "string",
-                    "description": "the three MiniMax-H3 fields, 90-170 words in total"
+                    "description": "the three MiniMax-H3 fields, 120-220 words in total"
                 }
             },
             "required": ["input", "orientation", "nsfw_result", "prompt"],

@@ -64,6 +64,11 @@ impl VideoPromptOptimizer for crate::media::RoutedMediaPromptOptimizer {
     }
 }
 
+/// Size of a video with sound. 576p is not ordered.
+const MOVIE_SIZE: &str = "480p";
+/// Length of a 480p video with sound.
+const MOVIE_SECONDS: u8 = 10;
+
 /// What the farm renders: a silent FastFrames clip, or a MiniMax-H3 video with sound and its
 /// options, where zero steps and no frame keep the farm's defaults.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -93,6 +98,8 @@ impl VideoRender {
         }
         DrawApiVideoOptions {
             steps: (self.steps > 0).then_some(self.steps),
+            size: Some(MOVIE_SIZE),
+            seconds: Some(MOVIE_SECONDS),
             orientation: self.orientation.map(VideoOrientation::as_str),
             image_b64: self.first_frame.as_deref(),
             last_image_b64: self.last_frame.as_deref(),
@@ -1319,11 +1326,9 @@ mod tests {
         let (_, render) = rendered_orientation("", None, true).await;
         assert_eq!(render.orientation, None, "the farm's landscape default");
         assert_eq!(
-            render.options(),
-            DrawApiVideoOptions {
-                steps: Some(4),
-                ..DrawApiVideoOptions::default()
-            }
+            serde_json::to_value(render.options()).expect("options"),
+            serde_json::json!({"steps": 4, "size": "480p", "seconds": 10}),
+            "a video with sound is ten seconds at 480p"
         );
     }
 
@@ -1346,9 +1351,17 @@ mod tests {
             portrait_movie.options(),
             DrawApiVideoOptions {
                 orientation: Some("portrait"),
-                ..DrawApiVideoOptions::default()
+                ..movie_options()
             }
         );
+    }
+
+    fn movie_options() -> DrawApiVideoOptions<'static> {
+        DrawApiVideoOptions {
+            size: Some(MOVIE_SIZE),
+            seconds: Some(MOVIE_SECONDS),
+            ..DrawApiVideoOptions::default()
+        }
     }
 
     fn frame(id: &str) -> VideoFrameRef {
@@ -1380,6 +1393,7 @@ mod tests {
                 orientation: None,
                 image_b64: Some("data:image/jpeg;base64,first"),
                 last_image_b64: Some("data:image/jpeg;base64,last"),
+                ..movie_options()
             },
             "a picture sets the frame; the optimizer's guess is not sent"
         );
