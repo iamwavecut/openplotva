@@ -15,7 +15,8 @@ use openplotva_media::{
 };
 use openplotva_server::ACTION_SEND_VIDEO;
 use openplotva_taskman::{
-    InMemoryTaskQueue, TaskQueueWorkItem, VideoGenJobParams, video_gen_job_params_from_payload,
+    InMemoryTaskQueue, TaskQueueWorkItem, VideoFrameRef, VideoGenJobParams,
+    video_gen_job_params_from_payload,
 };
 use openplotva_telegram::{
     ChatRef, ReplyParametersPlan, TELEGRAM_PARSE_MODE_HTML, TelegramClient, TelegramOutboundMethod,
@@ -64,12 +65,17 @@ impl VideoPromptOptimizer for crate::media::RoutedMediaPromptOptimizer {
 }
 
 /// What the farm renders: a silent FastFrames clip, or a MiniMax-H3 video with sound and its
-/// options, where zero steps and landscape keep the farm's defaults.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// options, where zero steps and no frame keep the farm's defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VideoRender {
     pub sound: bool,
     pub steps: u8,
-    pub orientation: VideoOrientation,
+    /// `None` leaves the frame to the farm: landscape, or the first picture's shape.
+    pub orientation: Option<VideoOrientation>,
+    /// Data URL of the picture the video starts from.
+    pub first_frame: Option<String>,
+    /// Data URL of the picture the video ends on.
+    pub last_frame: Option<String>,
 }
 
 impl VideoRender {
@@ -81,14 +87,15 @@ impl VideoRender {
         }
     }
 
-    fn options(&self) -> DrawApiVideoOptions {
+    fn options(&self) -> DrawApiVideoOptions<'_> {
         if !self.sound {
             return DrawApiVideoOptions::default();
         }
         DrawApiVideoOptions {
             steps: (self.steps > 0).then_some(self.steps),
-            orientation: (self.orientation == VideoOrientation::Portrait)
-                .then_some(VideoOrientation::Portrait.as_str()),
+            orientation: self.orientation.map(VideoOrientation::as_str),
+            image_b64: self.first_frame.as_deref(),
+            last_image_b64: self.last_frame.as_deref(),
         }
     }
 }
@@ -99,7 +106,7 @@ pub trait VideoGenerator: Send + Sync {
         &'a self,
         prompt: &'a str,
         job_id: i64,
-        render: VideoRender,
+        render: &'a VideoRender,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>>;
 }
 
@@ -111,7 +118,7 @@ where
         &'a self,
         prompt: &'a str,
         job_id: i64,
-        render: VideoRender,
+        render: &'a VideoRender,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
         Box::pin(async move {
             let (endpoint, options) = (render.endpoint(), render.options());
@@ -170,7 +177,25 @@ pub struct VideoDelivery {
     pub sound: bool,
 }
 
+/// A picture a video starts from or ends on, ready for draw-api and the prompt writer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LoadedVideoFrame {
+    /// `data:image/...;base64,...`.
+    pub data_url: String,
+    /// What the picture shows.
+    pub description: String,
+}
+
 pub trait VideoJobEffects: Send + Sync {
+    /// Download and describe one picture of a video with sound.
+    fn load_frame<'a>(
+        &'a self,
+        _params: &'a VideoGenJobParams,
+        _frame: &'a VideoFrameRef,
+    ) -> VideoJobFuture<'a, Result<LoadedVideoFrame, String>> {
+        Box::pin(async { Err("video frames are not supported here".to_owned()) })
+    }
+
     fn can_send_video<'a>(&'a self, chat_id: i64) -> VideoJobFuture<'a, bool>;
 
     /// Best-effort: mark the trigger message with the "generating" reaction.
@@ -195,11 +220,83 @@ pub trait VideoJobEffects: Send + Sync {
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>>;
 }
 
+/// Longest side of a picture sent to draw-api: it cover-crops to at most 1024×576, and the
+/// farm link is slow.
+const VIDEO_FRAME_MAX_SIDE: u32 = 1280;
+
+/// Downloads the pictures of a video with sound and describes them for the prompt writer.
+#[derive(Clone)]
+pub struct TelegramVideoFrames {
+    data_urls: crate::vision::TelegramClientVisionDataUrlProvider,
+    describer: Arc<dyn crate::dialog_tools::VisionDescriber>,
+}
+
+impl TelegramVideoFrames {
+    #[must_use]
+    pub fn new(
+        telegram: TelegramClient,
+        describer: Arc<dyn crate::dialog_tools::VisionDescriber>,
+    ) -> Self {
+        Self {
+            data_urls: crate::vision::TelegramClientVisionDataUrlProvider::new(telegram)
+                .with_max_side(VIDEO_FRAME_MAX_SIDE),
+            describer,
+        }
+    }
+
+    async fn load(
+        &self,
+        params: &VideoGenJobParams,
+        frame: &VideoFrameRef,
+    ) -> Result<LoadedVideoFrame, String> {
+        use crate::vision::TelegramVisionDataUrlProvider as _;
+
+        let data_url = self
+            .data_urls
+            .telegram_file_data_url(&frame.file_id, "photo", None)
+            .await
+            .map_err(|error| format!("download the picture: {error}"))?;
+        let picture = openplotva_core::ChatAttachment {
+            kind: "image".to_owned(),
+            source: "message".to_owned(),
+            file_id: frame.file_id.clone(),
+            file_unique_id: frame.file_unique_id.clone(),
+            ..openplotva_core::ChatAttachment::default()
+        };
+        let described = self
+            .describer
+            .describe_image(crate::dialog_tools::VisionDescribeRequest {
+                file_id: frame.file_unique_id.clone(),
+                chat_id: params.chat_id,
+                message_id: params.message_id,
+                thread_id: params.thread_id,
+                message_meta: openplotva_core::ChatMessageMeta {
+                    attachments: vec![picture],
+                    ..openplotva_core::ChatMessageMeta::default()
+                },
+            })
+            .await
+            .map_err(|error| format!("describe the picture: {error}"))?;
+        let description = described.caption.trim();
+        if description.is_empty()
+            || description == crate::vision::VISION_UNAVAILABLE_CAPTION
+            || !described.visual_error.trim().is_empty()
+        {
+            return Err("the picture has no description".to_owned());
+        }
+        Ok(LoadedVideoFrame {
+            data_url,
+            description: description.to_owned(),
+        })
+    }
+}
+
 /// Telegram effects: permission policy, reaction lifecycle, `sendAnimation` and `sendVideo`.
 pub struct TelegramVideoJobEffects<Store> {
     permissions: Arc<ChatPermissionPolicy<Store>>,
     telegram: TelegramClient,
     reactions: Option<crate::reactions::GenerationReactions>,
+    frames: Option<TelegramVideoFrames>,
 }
 
 impl<Store> TelegramVideoJobEffects<Store> {
@@ -209,12 +306,20 @@ impl<Store> TelegramVideoJobEffects<Store> {
             permissions,
             telegram,
             reactions: None,
+            frames: None,
         }
     }
 
     #[must_use]
     pub fn with_reaction_ux(mut self, reactions: crate::reactions::GenerationReactions) -> Self {
         self.reactions = Some(reactions);
+        self
+    }
+
+    /// Let videos with sound start from (and end on) chat pictures.
+    #[must_use]
+    pub fn with_frames(mut self, frames: TelegramVideoFrames) -> Self {
+        self.frames = Some(frames);
         self
     }
 
@@ -238,6 +343,19 @@ impl<Store> VideoJobEffects for TelegramVideoJobEffects<Store>
 where
     Store: ChatPermissionStore + Send + Sync,
 {
+    fn load_frame<'a>(
+        &'a self,
+        params: &'a VideoGenJobParams,
+        frame: &'a VideoFrameRef,
+    ) -> VideoJobFuture<'a, Result<LoadedVideoFrame, String>> {
+        Box::pin(async move {
+            match &self.frames {
+                Some(frames) => frames.load(params, frame).await,
+                None => Err("video frames are not configured".to_owned()),
+            }
+        })
+    }
+
     fn can_send_video<'a>(&'a self, chat_id: i64) -> VideoJobFuture<'a, bool> {
         Box::pin(async move {
             self.permissions
@@ -428,6 +546,7 @@ where
         .signal_progress(params.chat_id, params.message_id)
         .await;
     let requested_orientation = VideoOrientation::parse(&params.orientation);
+    let frames = load_video_frames(effects, params).await;
     let optimized = optimizer
         .optimize_video_prompt(
             &params.request_text,
@@ -435,6 +554,10 @@ where
             VideoPromptTarget {
                 sound: params.sound,
                 orientation: requested_orientation,
+                pictures: frames
+                    .iter()
+                    .map(|frame| frame.description.clone())
+                    .collect(),
             },
         )
         .await?;
@@ -447,15 +570,25 @@ where
             .await;
         return Ok(VideoJobOutcome::Blocked { message_id });
     }
+    // A picture sets the frame unless the user asked for one; without pictures the optimizer
+    // infers it, and only portrait differs from the farm's default.
+    let orientation = if frames.is_empty() {
+        requested_orientation
+            .or(optimized.orientation)
+            .filter(|orientation| *orientation == VideoOrientation::Portrait)
+    } else {
+        requested_orientation
+    };
+    let mut frames = frames.into_iter().map(|frame| frame.data_url);
     let render = VideoRender {
         sound: params.sound,
         steps: params.steps,
-        orientation: requested_orientation
-            .or(optimized.orientation)
-            .unwrap_or_default(),
+        orientation,
+        first_frame: frames.next(),
+        last_frame: frames.next(),
     };
     let video = generator
-        .generate_video(&optimized.prompt, job_id, render)
+        .generate_video(&optimized.prompt, job_id, &render)
         .await?;
     let adult = optimized.nsfw_result == NsfwResult::Adult;
     let message_id = effects
@@ -478,6 +611,37 @@ where
         .clear_signal(params.chat_id, params.message_id)
         .await;
     Ok(VideoJobOutcome::Delivered { message_id })
+}
+
+/// The pictures of a video with sound. A picture that cannot be loaded drops them all: the
+/// video is then made from the text alone instead of failing.
+async fn load_video_frames<Effects>(
+    effects: &Effects,
+    params: &VideoGenJobParams,
+) -> Vec<LoadedVideoFrame>
+where
+    Effects: VideoJobEffects + ?Sized,
+{
+    if !params.sound {
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    for frame in params.frames.iter().take(2) {
+        match effects.load_frame(params, frame).await {
+            Ok(loaded) => frames.push(loaded),
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = params.chat_id,
+                    message_id = params.message_id,
+                    file_unique_id = %frame.file_unique_id,
+                    %error,
+                    "video frame unavailable; making the video from text"
+                );
+                return Vec::new();
+            }
+        }
+    }
+    frames
 }
 
 /// The clip title shown like a drawing's: the dialog caption, else the brief.
@@ -656,13 +820,13 @@ mod tests {
             &'a self,
             prompt: &'a str,
             job_id: i64,
-            render: VideoRender,
+            render: &'a VideoRender,
         ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
             self.prompts
                 .lock()
                 .expect("prompts")
                 .push((prompt.to_owned(), job_id));
-            self.renders.lock().expect("renders").push(render);
+            self.renders.lock().expect("renders").push(render.clone());
             let fail = self.fail;
             Box::pin(async move {
                 if fail {
@@ -687,8 +851,10 @@ mod tests {
     #[derive(Default)]
     struct RecordingEffects {
         denied: bool,
+        missing_frames: bool,
         events: Mutex<Vec<String>>,
         sent: Mutex<Vec<VideoDelivery>>,
+        loaded_frames: Mutex<Vec<String>>,
     }
 
     impl RecordingEffects {
@@ -698,6 +864,28 @@ mod tests {
     }
 
     impl VideoJobEffects for RecordingEffects {
+        fn load_frame<'a>(
+            &'a self,
+            _params: &'a VideoGenJobParams,
+            frame: &'a VideoFrameRef,
+        ) -> VideoJobFuture<'a, Result<LoadedVideoFrame, String>> {
+            self.loaded_frames
+                .lock()
+                .expect("frames")
+                .push(frame.file_unique_id.clone());
+            let id = frame.file_unique_id.clone();
+            let missing = self.missing_frames && id == "last";
+            Box::pin(async move {
+                if missing {
+                    return Err("file is gone".to_owned());
+                }
+                Ok(LoadedVideoFrame {
+                    data_url: format!("data:image/jpeg;base64,{id}"),
+                    description: format!("What {id} shows"),
+                })
+            })
+        }
+
         fn can_send_video<'a>(&'a self, _chat_id: i64) -> VideoJobFuture<'a, bool> {
             let allowed = !self.denied;
             Box::pin(async move { allowed })
@@ -767,6 +955,7 @@ mod tests {
             sound: false,
             steps: 0,
             orientation: String::new(),
+            frames: Vec::new(),
         }
     }
 
@@ -1071,6 +1260,21 @@ mod tests {
         inferred: Option<VideoOrientation>,
         sound: bool,
     ) -> (VideoPromptTarget, VideoRender) {
+        rendered_with(
+            &RecordingEffects::default(),
+            requested,
+            inferred,
+            VideoGenJobParams { sound, ..params() },
+        )
+        .await
+    }
+
+    async fn rendered_with(
+        effects: &RecordingEffects,
+        requested: &str,
+        inferred: Option<VideoOrientation>,
+        params: VideoGenJobParams,
+    ) -> (VideoPromptTarget, VideoRender) {
         let optimizer = FixedOptimizer::new(Ok(VideoOptimize {
             prompt: "A fox runs through snow.".to_owned(),
             nsfw_result: NsfwResult::Safe,
@@ -1080,20 +1284,19 @@ mod tests {
         execute_video_gen_job(
             &optimizer,
             &generator,
-            &RecordingEffects::default(),
+            effects,
             &VideoGenJobParams {
-                sound,
                 steps: 4,
                 orientation: requested.to_owned(),
-                ..params()
+                ..params
             },
             9,
             true,
         )
         .await
         .expect("delivered");
-        let target = optimizer.targets.lock().expect("targets")[0];
-        let render = generator.renders.lock().expect("renders")[0];
+        let target = optimizer.targets.lock().expect("targets")[0].clone();
+        let render = generator.renders.lock().expect("renders")[0].clone();
         (target, render)
     }
 
@@ -1107,19 +1310,19 @@ mod tests {
             Some(Portrait),
             "the optimizer composes for it"
         );
-        assert_eq!(render.orientation, Portrait);
+        assert_eq!(render.orientation, Some(Portrait));
 
         let (target, render) = rendered_orientation("", Some(Portrait), true).await;
         assert_eq!(target.orientation, None, "the optimizer infers the frame");
-        assert_eq!(render.orientation, Portrait);
+        assert_eq!(render.orientation, Some(Portrait));
 
         let (_, render) = rendered_orientation("", None, true).await;
-        assert_eq!(render.orientation, Landscape, "landscape by default");
+        assert_eq!(render.orientation, None, "the farm's landscape default");
         assert_eq!(
             render.options(),
             DrawApiVideoOptions {
                 steps: Some(4),
-                orientation: None,
+                ..DrawApiVideoOptions::default()
             }
         );
     }
@@ -1136,16 +1339,107 @@ mod tests {
         );
         let portrait_movie = VideoRender {
             sound: true,
-            steps: 0,
-            orientation: VideoOrientation::Portrait,
+            orientation: Some(VideoOrientation::Portrait),
+            ..VideoRender::default()
         };
         assert_eq!(
             portrait_movie.options(),
             DrawApiVideoOptions {
-                steps: None,
                 orientation: Some("portrait"),
+                ..DrawApiVideoOptions::default()
             }
         );
+    }
+
+    fn frame(id: &str) -> VideoFrameRef {
+        VideoFrameRef {
+            file_id: format!("{id}-file"),
+            file_unique_id: id.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pictures_become_the_first_and_last_frame_and_the_optimizer_sees_them() {
+        let effects = RecordingEffects::default();
+        let (target, render) = rendered_with(
+            &effects,
+            "",
+            Some(VideoOrientation::Portrait),
+            VideoGenJobParams {
+                sound: true,
+                frames: vec![frame("first"), frame("last")],
+                ..params()
+            },
+        )
+        .await;
+        assert_eq!(target.pictures, ["What first shows", "What last shows"]);
+        assert_eq!(
+            render.options(),
+            DrawApiVideoOptions {
+                steps: Some(4),
+                orientation: None,
+                image_b64: Some("data:image/jpeg;base64,first"),
+                last_image_b64: Some("data:image/jpeg;base64,last"),
+            },
+            "a picture sets the frame; the optimizer's guess is not sent"
+        );
+
+        let (_, render) = rendered_with(
+            &effects,
+            "landscape",
+            None,
+            VideoGenJobParams {
+                sound: true,
+                frames: vec![frame("first")],
+                ..params()
+            },
+        )
+        .await;
+        assert_eq!(render.orientation, Some(VideoOrientation::Landscape));
+        assert_eq!(
+            render.first_frame.as_deref(),
+            Some("data:image/jpeg;base64,first")
+        );
+        assert_eq!(render.last_frame, None);
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_cannot_be_loaded_leaves_a_video_from_text() {
+        let effects = RecordingEffects {
+            missing_frames: true,
+            ..RecordingEffects::default()
+        };
+        let (target, render) = rendered_with(
+            &effects,
+            "",
+            None,
+            VideoGenJobParams {
+                sound: true,
+                frames: vec![frame("first"), frame("last")],
+                ..params()
+            },
+        )
+        .await;
+        assert!(target.pictures.is_empty());
+        assert_eq!((render.first_frame, render.last_frame), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_silent_clip_ignores_pictures() {
+        let effects = RecordingEffects::default();
+        let (target, render) = rendered_with(
+            &effects,
+            "",
+            None,
+            VideoGenJobParams {
+                frames: vec![frame("first")],
+                ..params()
+            },
+        )
+        .await;
+        assert!(target.pictures.is_empty());
+        assert_eq!(render.options(), DrawApiVideoOptions::default());
+        assert!(effects.loaded_frames.lock().expect("frames").is_empty());
     }
 
     #[test]

@@ -202,6 +202,7 @@ impl RoutedMediaPromptOptimizer {
                     let prompt_store = Arc::clone(&self.prompt_store);
                     let request = request.clone();
                     let brief = brief.clone();
+                    let target = target.clone();
                     async move {
                         if attempt.protocol
                             == Some(openplotva_llm::provider_schema::Protocol::Genkit)

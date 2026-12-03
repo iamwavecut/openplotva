@@ -122,6 +122,7 @@ pub async fn dispatch_dialog_tool(
                 caption: step.caption.clone(),
                 quality: step.quality.trim().to_lowercase(),
                 orientation: step.orientation.trim().to_lowercase(),
+                file_ids: step.file_ids.clone(),
             };
             if movie {
                 toolbox.make_movie(request).await

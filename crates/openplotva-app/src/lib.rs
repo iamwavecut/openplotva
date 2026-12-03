@@ -3903,7 +3903,7 @@ async fn start_runtime_workers(
     .with_image_fallback_notice_sender(Arc::new(
         dialog_messages::DrawQueueNoticeDispatcherSender::new(Arc::clone(&dispatcher_queue)),
     ))
-    .with_vision_describer(dialog_tool_media);
+    .with_vision_describer(Arc::clone(&dialog_tool_media));
     if config.video.enabled {
         app_dialog_toolbox = app_dialog_toolbox.with_video_scheduler(dialog_tool_adapter.clone());
     }
@@ -4445,7 +4445,11 @@ async fn start_runtime_workers(
                     Arc::clone(&permission_policy),
                     telegram.clone(),
                 )
-                .with_reaction_ux(Arc::clone(&generation_reactions)),
+                .with_reaction_ux(Arc::clone(&generation_reactions))
+                .with_frames(video_jobs::TelegramVideoFrames::new(
+                    telegram.clone(),
+                    Arc::clone(&dialog_tool_media),
+                )),
             }) as Arc<dyn video_jobs::VideoJobRunner>
         });
     let vip_image_queue = Arc::clone(&task_queue_for_updates);

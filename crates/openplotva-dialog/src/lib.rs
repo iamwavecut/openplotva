@@ -306,6 +306,9 @@ pub struct VideoRequest {
     /// Frame of a video with sound: "portrait" (vertical) or empty for landscape.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub orientation: String,
+    /// Pictures a video with sound starts from (and ends on, with two).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -723,6 +726,15 @@ const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
         description: "\"high\" only when the user explicitly asks for a more detailed, sharper or \
                   higher-quality video with sound; it takes about twice as long. Omit it otherwise.",
     },
+    ToolArgSpec {
+        name: "file_ids",
+        required: false,
+        description: "Pictures to animate, for a video with sound: one picture is the first frame, \
+                  two are the first and the last frame, in that order. Copy their file_id handle \
+                  or file_unique_id from the dialog attachments. Omit for a video from text, or \
+                  when the pictures are attached to or quoted by the current message: they are \
+                  used automatically.",
+    },
 ];
 
 const VISION_IMAGE_ARGS: &[ToolArgSpec] = &[ToolArgSpec {
@@ -962,8 +974,8 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
         summary: "Generate a GIF: a short silent video clip from a text description.",
         when_to_use: "Use when the latest user message asks for a GIF (гифка, gif) or explicitly \
                       for a clip without sound. For any other video request call make_movie. It \
-                      makes one continuous five-second shot from text only; it cannot animate an \
-                      attached picture.",
+                      makes one continuous five-second shot from text only; it cannot animate a \
+                      picture.",
         result: "Schedules video generation and ENDS your turn; the clip arrives asynchronously. \
                  Call it without accompanying text or a promise to make the clip: text alongside \
                  a tool call is not published.",
@@ -978,8 +990,9 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
                       animation or moving picture (видео, ролик, клип, фильм, анимация, \
                       сгенерируй видео) and does not ask for a GIF. Call it for every user: the \
                       bot checks VIP itself and makes a silent clip for users without VIP. Pass \
-                      any line the user wants spoken verbatim in prompt. It renders from text \
-                      only; it cannot animate an attached picture.",
+                      any line the user wants spoken verbatim in prompt. A VIP video can start \
+                      from a picture (оживи картинку) and end on a second one; describe in prompt \
+                      what should happen to them.",
         result: "Schedules video generation and ENDS your turn; the video arrives asynchronously. \
                  Call it without accompanying text or a promise to make the video: text alongside \
                  a tool call is not published.",

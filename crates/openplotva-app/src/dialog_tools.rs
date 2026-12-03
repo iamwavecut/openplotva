@@ -25,7 +25,7 @@ use openplotva_media::video::VideoOrientation;
 use openplotva_taskman::{
     ADMIN_COMMAND_PRIORITY, DEFAULT_PRIORITY, HIGHEST_PRIORITY, IMAGE_REGULAR_QUEUE_NAME,
     IMAGE_VIP_PRIORITY, IMAGE_VIP_QUEUE_NAME, ImageEditJobParams, ImageGenJobParams,
-    InMemoryTaskQueue, MUSIC_VIP_QUEUE_NAME, MusicGenJobParams, VideoGenJobParams,
+    InMemoryTaskQueue, MUSIC_VIP_QUEUE_NAME, MusicGenJobParams, VideoFrameRef, VideoGenJobParams,
     fallback_queue_time_estimate, format_duration_ru, format_go_duration, new_image_edit_job_at,
     new_image_gen_job_at, new_music_gen_job_at, new_video_gen_job_at,
 };
@@ -939,6 +939,8 @@ pub struct VideoScheduleRequest {
     pub orientation: String,
     /// Asked with an admin shortcut: the job jumps every queue.
     pub admin_command: bool,
+    /// Pictures a video with sound starts from and, with two, ends on.
+    pub frames: Vec<VideoFrameRef>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1732,6 +1734,7 @@ impl VideoScheduler for TaskmanDialogToolAdapter {
                     } else {
                         String::new()
                     },
+                    frames: if sound { request.frames } else { Vec::new() },
                 },
                 OffsetDateTime::now_utc(),
             )
@@ -2636,6 +2639,10 @@ impl<RatesFetcherT, RatesDispatcherT, TranslatorT>
                 "video service unavailable",
             ));
         };
+        let frames = match video_frame_attachments(&req) {
+            Ok(frames) => frames,
+            Err(reason) => return Ok(ToolResult::failed(format!("{tool}_frames_invalid"), reason)),
+        };
         let request = VideoScheduleRequest {
             chat_id: req.context.chat_id,
             thread_id: req.context.thread_id,
@@ -2652,6 +2659,13 @@ impl<RatesFetcherT, RatesDispatcherT, TranslatorT>
                 .unwrap_or_default()
                 .to_owned(),
             admin_command: req.context.message_meta.admin_command,
+            frames: frames
+                .into_iter()
+                .map(|frame| VideoFrameRef {
+                    file_id: frame.file_id,
+                    file_unique_id: frame.file_unique_id,
+                })
+                .collect(),
         };
         match scheduler.schedule_video(request).await {
             Ok(result) => Ok(dialog_make_video_tool_result(&result, tool)),
@@ -3124,18 +3138,43 @@ where
 }
 
 fn draw_image_attachments(req: &DrawRequest) -> Result<Vec<ChatAttachment>, String> {
-    let available = &req.context.image_attachments;
-    if !req.file_ids.is_empty() {
+    validate_image_edit_sources(selected_image_attachments(&req.context, &req.file_ids)?)
+}
+
+/// Pictures a video starts from and ends on: at most two, from `file_ids` or else from the
+/// current message and its quote.
+fn video_frame_attachments(req: &VideoRequest) -> Result<Vec<ChatAttachment>, String> {
+    let frames: Vec<ChatAttachment> = selected_image_attachments(&req.context, &req.file_ids)?
+        .into_iter()
+        .filter(|image| image.kind.trim() == "image")
+        .collect();
+    if frames.len() > MAX_VIDEO_FRAMES {
+        return Err(format!(
+            "a video starts from one picture or runs from a first to a last picture; {} were given",
+            frames.len()
+        ));
+    }
+    Ok(frames)
+}
+
+/// The first and the last frame of a video.
+const MAX_VIDEO_FRAMES: usize = 2;
+
+/// Pictures named by `file_ids`, or else the current message's pictures with their media group.
+fn selected_image_attachments(
+    context: &openplotva_dialog::ToolContext,
+    file_ids: &[String],
+) -> Result<Vec<ChatAttachment>, String> {
+    let available = &context.image_attachments;
+    if !file_ids.is_empty() {
         let mut selected = Vec::<ChatAttachment>::new();
-        for id in &req.file_ids {
+        for id in file_ids {
             let id = id.trim();
-            let id = req
-                .context
+            let id = context
                 .image_reference_ids
                 .get(id)
                 .map_or(id, |value| value.trim());
-            let Some(image) = req
-                .context
+            let Some(image) = context
                 .message_meta
                 .attachments
                 .iter()
@@ -3155,10 +3194,10 @@ fn draw_image_attachments(req: &DrawRequest) -> Result<Vec<ChatAttachment>, Stri
                 selected.push(image.clone());
             }
         }
-        return validate_image_edit_sources(selected);
+        return Ok(selected);
     }
 
-    let current = &req.context.message_meta.attachments;
+    let current = &context.message_meta.attachments;
     let mut selected = Vec::<ChatAttachment>::new();
     for image in current {
         if image.kind.trim() == "image" && !image.media_group_id.trim().is_empty() {
@@ -3180,7 +3219,7 @@ fn draw_image_attachments(req: &DrawRequest) -> Result<Vec<ChatAttachment>, Stri
             selected.push(image.clone());
         }
     }
-    validate_image_edit_sources(selected)
+    Ok(selected)
 }
 
 fn validate_image_edit_sources(images: Vec<ChatAttachment>) -> Result<Vec<ChatAttachment>, String> {
@@ -5474,6 +5513,7 @@ mod tests {
             steps: 0,
             orientation: String::new(),
             admin_command: false,
+            frames: Vec::new(),
         }
     }
 
@@ -5533,6 +5573,7 @@ mod tests {
                 sound: false,
                 steps: 0,
                 orientation: String::new(),
+                frames: Vec::new(),
             })
         );
         assert_eq!(
@@ -5809,6 +5850,7 @@ mod tests {
             caption: "Кот танцует".to_owned(),
             quality: quality.to_owned(),
             orientation: orientation.to_owned(),
+            file_ids: Vec::new(),
         };
         toolbox.make_video(request("high", "portrait")).await?;
         toolbox.make_movie(request("", "square")).await?;
@@ -5824,6 +5866,101 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(4, "portrait", true), (0, "", true)]
         );
+        Ok(())
+    }
+
+    fn picture(id: &str, source: &str) -> ChatAttachment {
+        ChatAttachment {
+            kind: "image".to_owned(),
+            source: source.to_owned(),
+            file_id: format!("{id}-file"),
+            file_unique_id: id.to_owned(),
+            ..ChatAttachment::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn video_tools_take_up_to_two_pictures_as_first_and_last_frame()
+    -> Result<(), ToolboxError> {
+        let scheduler = Arc::new(VideoSchedulerRecorder::default());
+        let toolbox = toolbox(None).with_video_scheduler(scheduler.clone());
+        let request = |attached: Vec<ChatAttachment>, file_ids: &[&str]| VideoRequest {
+            context: ToolContext {
+                message_meta: ChatMessageMeta {
+                    attachments: attached,
+                    ..ChatMessageMeta::default()
+                },
+                image_attachments: vec![picture("old-a", "history"), picture("old-b", "history")],
+                ..context()
+            },
+            prompt: "The cat jumps".to_owned(),
+            caption: "Кот прыгает".to_owned(),
+            file_ids: file_ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..VideoRequest::default()
+        };
+
+        toolbox
+            .make_movie(request(vec![picture("attached", "message")], &[]))
+            .await?;
+        toolbox
+            .make_movie(request(Vec::new(), &["old-b", "old-a"]))
+            .await?;
+        let refused = toolbox
+            .make_movie(request(
+                vec![
+                    picture("a", "message"),
+                    picture("b", "message"),
+                    picture("c", "quoted"),
+                ],
+                &[],
+            ))
+            .await?;
+
+        let recorded = scheduler.0.lock().expect("videos");
+        let ids = |index: usize| {
+            recorded[index]
+                .frames
+                .iter()
+                .map(|frame| (frame.file_unique_id.as_str(), frame.file_id.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(0), [("attached", "attached-file")]);
+        assert_eq!(
+            ids(1),
+            [("old-b", "old-b-file"), ("old-a", "old-a-file")],
+            "file_ids keep their order: first frame, then last"
+        );
+        assert_eq!(recorded.len(), 2, "three pictures are not scheduled");
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code.as_str()),
+            Some("make_movie_frames_invalid")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_video_with_sound_keeps_its_pictures() -> Result<(), ToolboxError> {
+        let frames = vec![VideoFrameRef {
+            file_id: "first-file".to_owned(),
+            file_unique_id: "first".to_owned(),
+        }];
+        for (vip, text, kept) in [
+            (true, "оживи картинку", true),
+            (true, "сделай гифку из картинки", false),
+            (false, "оживи картинку", false),
+        ] {
+            let (queue, _) = schedule_video_as(
+                vip,
+                VideoScheduleRequest {
+                    message_text: text.to_owned(),
+                    frames: frames.clone(),
+                    ..video_request(11)
+                },
+            )
+            .await?;
+            let params = scheduled_video_params(&queue);
+            assert_eq!(params.frames.is_empty(), !kept, "{text}, vip {vip}");
+        }
         Ok(())
     }
 
