@@ -92,7 +92,12 @@ pub const AIFARM_DRAW_API_DEFAULT_POLL_INTERVAL: StdDuration = StdDuration::from
 pub const AIFARM_DRAW_API_DEFAULT_CAPACITY_WAIT: StdDuration = StdDuration::from_secs(4 * 60);
 /// Local slack over `capacity_wait` for the held submit round-trip itself.
 const AIFARM_DRAW_API_SUBMIT_MARGIN: StdDuration = StdDuration::from_secs(30);
-const AIFARM_DRAW_API_POLL_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// One status poll, body included. A finished job carries its result (an MP4 is several MB of
+/// base64), and the farm link can drop to 180 KB/s, so the bound covers the download.
+const AIFARM_DRAW_API_POLL_TIMEOUT: StdDuration = StdDuration::from_secs(90);
+/// Error text of a finished job whose result was lost: Discovery deletes a terminal job once
+/// it has been read, so a status read that failed while downloading the result leaves a 404.
+pub const DRAW_API_RESULT_LOST: &str = "draw-api result lost";
 const AIFARM_DRAW_API_MAX_POLL_RETRY_DELAY: StdDuration = StdDuration::from_secs(10);
 /// Bound for one Telegram call made by a media generation worker. The worker
 /// holds the accelerator slot while it waits, and the shared HTTP timeout is
@@ -773,12 +778,23 @@ pub struct DrawApiVideo {
     pub fps: i64,
 }
 
+/// Options of a MiniMax-H3 render; `None` keeps the farm's default (2 steps, 480p landscape).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct DrawApiVideoOptions {
+    /// Sampling steps: 2 or 4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u8>,
+    /// "landscape" or "portrait".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<&'static str>,
+}
+
 #[derive(Serialize)]
 struct DrawApiVideoRequest<'a> {
     prompt: &'a str,
     format: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    steps: Option<u8>,
+    #[serde(flatten)]
+    options: DrawApiVideoOptions,
 }
 
 /// AIFarm draw-api image generator.
@@ -934,13 +950,13 @@ where
         })
     }
 
-    /// Generate one MP4 clip from an English video prompt.
-    /// Render one clip on a draw-api video `endpoint`: FastFrames (silent) or MiniMax-H3 (sound).
+    /// Render one MP4 clip on a draw-api video `endpoint`: FastFrames (silent) or MiniMax-H3
+    /// (sound, with its `options`).
     pub async fn generate_video_with_job_id(
         &self,
         endpoint: &str,
         prompt: &str,
-        steps: Option<u8>,
+        options: DrawApiVideoOptions,
         job_id: &str,
     ) -> Result<DrawApiVideo, ImageGenerationError> {
         let prompt = prompt.trim();
@@ -952,7 +968,7 @@ where
         let payload = serde_json::to_vec(&DrawApiVideoRequest {
             prompt,
             format: "mp4",
-            steps,
+            options,
         })
         .map_err(|err| ImageGenerationError::Provider(err.to_string()))?;
         let job_id = self
@@ -1087,6 +1103,15 @@ where
                     }
                     self.cfg.poll_interval
                 }
+                Err(DrawApiPollError::NotFound(error)) => {
+                    return Err(if poll_failures > 0 {
+                        ImageGenerationError::Provider(format!(
+                            "{DRAW_API_RESULT_LOST}: job {job_id} is gone after a failed status read"
+                        ))
+                    } else {
+                        error
+                    });
+                }
                 Err(DrawApiPollError::Terminal(error)) => return Err(error),
                 Err(DrawApiPollError::Retryable(error)) => {
                     if Instant::now() >= deadline {
@@ -1146,10 +1171,10 @@ where
                 response.status_code,
                 String::from_utf8_lossy(&response.body).trim()
             ));
-            return Err(if matches!(response.status_code, 408 | 429 | 500..=599) {
-                DrawApiPollError::Retryable(error)
-            } else {
-                DrawApiPollError::Terminal(error)
+            return Err(match response.status_code {
+                408 | 429 | 500..=599 => DrawApiPollError::Retryable(error),
+                404 => DrawApiPollError::NotFound(error),
+                _ => DrawApiPollError::Terminal(error),
             });
         }
         let envelope =
@@ -1179,6 +1204,8 @@ where
 
 enum DrawApiPollError {
     Retryable(ImageGenerationError),
+    /// The job is gone; after a failed read it means its result was lost.
+    NotFound(ImageGenerationError),
     Terminal(ImageGenerationError),
 }
 
@@ -8824,7 +8851,7 @@ mod tests {
             .generate_video_with_job_id(
                 AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME,
                 " A grey cat catches a snowflake. ",
-                None,
+                DrawApiVideoOptions::default(),
                 "video-77",
             )
             .await
@@ -8887,7 +8914,10 @@ mod tests {
                 .generate_video_with_job_id(
                     AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME,
                     "rain",
-                    Some(4),
+                    DrawApiVideoOptions {
+                        steps: Some(4),
+                        orientation: None,
+                    },
                     "video-78"
                 )
                 .await,
@@ -8970,10 +9000,14 @@ mod tests {
         let probe = transport.clone();
         let generator = fastframes_generator(transport);
 
-        let video =
-            crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 77, false, 0)
-                .await
-                .expect("the second submission renders the clip");
+        let video = crate::video_jobs::VideoGenerator::generate_video(
+            &generator,
+            "rain",
+            77,
+            crate::video_jobs::VideoRender::default(),
+        )
+        .await
+        .expect("the second submission renders the clip");
 
         assert_eq!(video.bytes, clip.to_vec());
         assert_eq!(
@@ -8997,10 +9031,18 @@ mod tests {
         let probe = transport.clone();
         let generator = fastframes_generator(transport);
 
-        let error =
-            crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 78, true, 4)
-                .await
-                .expect_err("a bad request fails the clip");
+        let error = crate::video_jobs::VideoGenerator::generate_video(
+            &generator,
+            "rain",
+            78,
+            crate::video_jobs::VideoRender {
+                sound: true,
+                steps: 4,
+                orientation: openplotva_media::video::VideoOrientation::Portrait,
+            },
+        )
+        .await
+        .expect_err("a bad request fails the clip");
 
         assert!(error.contains("draw-api status 400"), "{error}");
         assert_eq!(submitted_idempotency_keys(&probe), ["video-78"]);
@@ -9010,6 +9052,89 @@ mod tests {
             job.invocation.endpoint_name, AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME,
             "a video with sound renders on the MiniMax-H3 endpoint"
         );
+        let body = decode_discovery_body(&job.invocation.body).expect("video body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("video request"),
+            json!({"prompt": "rain", "format": "mp4", "steps": 4, "orientation": "portrait"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_lost_after_a_failed_status_read_is_rendered_again() {
+        let clip = [0_u8, 0, 0, 24, b'f', b't', b'y', b'p'];
+        let clip_reply = serde_json::to_vec(&json!({
+            "request_id": "video-79-retry",
+            "video_b64": general_purpose::STANDARD.encode(clip),
+            "mime_type": "video/mp4",
+            "width": 480,
+            "height": 832,
+            "frames": 124,
+            "fps": 24
+        }))
+        .expect("video payload");
+        let transport = AifarmTransportStub::new(vec![
+            Ok(json_response(
+                json!({"job_id": "job-1", "state": "processing"}),
+            )),
+            Err("error decoding response body".into()),
+            Ok(AifarmHttpResponse {
+                status_code: 404,
+                body: br#"{"detail":"job not found"}"#.to_vec(),
+                ..AifarmHttpResponse::default()
+            }),
+            Ok(json_response(
+                json!({"job_id": "job-2", "state": "processing"}),
+            )),
+            Ok(json_response(draw_reply("job-2", 200, &clip_reply))),
+        ]);
+        let probe = transport.clone();
+        let generator = fastframes_generator(transport);
+
+        let video = crate::video_jobs::VideoGenerator::generate_video(
+            &generator,
+            "rain",
+            79,
+            crate::video_jobs::VideoRender {
+                sound: true,
+                ..crate::video_jobs::VideoRender::default()
+            },
+        )
+        .await
+        .expect("the second submission delivers the video");
+
+        assert_eq!(video.bytes, clip.to_vec());
+        assert_eq!(
+            submitted_idempotency_keys(&probe),
+            ["video-79", "video-79-retry"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_job_without_a_failed_read_is_not_rendered_again() {
+        let transport = AifarmTransportStub::new(vec![
+            Ok(json_response(
+                json!({"job_id": "job-1", "state": "processing"}),
+            )),
+            Ok(AifarmHttpResponse {
+                status_code: 404,
+                body: br#"{"detail":"job not found"}"#.to_vec(),
+                ..AifarmHttpResponse::default()
+            }),
+        ]);
+        let probe = transport.clone();
+        let generator = fastframes_generator(transport);
+
+        let error = crate::video_jobs::VideoGenerator::generate_video(
+            &generator,
+            "rain",
+            80,
+            crate::video_jobs::VideoRender::default(),
+        )
+        .await
+        .expect_err("an unknown job fails the clip");
+
+        assert!(error.contains("status 404"), "{error}");
+        assert_eq!(submitted_idempotency_keys(&probe), ["video-80"]);
     }
 
     async fn submitted_draw_request(endpoint_name: &str, request: ImageGenerationRequest) -> Value {
@@ -9360,18 +9485,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn aifarm_draw_api_poll_recovers_from_a_hanging_request() {
         let transport = DelayedAifarmTransport::new(
-            vec![(StdDuration::from_secs(90), completed_draw_poll_response())],
+            vec![(StdDuration::from_secs(600), completed_draw_poll_response())],
             completed_draw_poll_response(),
         );
         let generator =
             AifarmDrawApiImageGenerator::with_transport(draw_poll_test_config(), transport);
         let started = Instant::now();
         let result = generator
-            .wait_draw_api_job("accepted-job", started + StdDuration::from_secs(60))
+            .wait_draw_api_job("accepted-job", started + StdDuration::from_secs(300))
             .await
             .expect("retry a hung status request within the inference budget");
         assert_eq!(result.urls, vec!["https://img.test/recovered.png"]);
-        assert!(started.elapsed() < StdDuration::from_secs(60));
+        assert!(started.elapsed() < AIFARM_DRAW_API_POLL_TIMEOUT + StdDuration::from_secs(5));
     }
 
     #[tokio::test]

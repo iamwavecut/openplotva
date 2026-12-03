@@ -11,12 +11,52 @@ pub const VIDEO_OPTIMIZER_PROMPT_NAME: &str = "video/optimizer";
 pub const MOVIE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_optimizer";
 pub const VIDEO_OPTIMIZER_TOOL_NAME: &str = "optimize_video_prompt";
 
+/// Frame of a video with sound. FastFrames renders landscape only.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+}
+
+impl VideoOrientation {
+    /// `"landscape"` or `"portrait"`, any case; anything else is `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "landscape" => Some(Self::Landscape),
+            "portrait" => Some(Self::Portrait),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Landscape => "landscape",
+            Self::Portrait => "portrait",
+        }
+    }
+}
+
+/// The clip the optimizer writes a prompt for.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VideoPromptTarget {
+    /// A video with sound (MiniMax-H3) instead of a silent clip (FastFrames).
+    pub sound: bool,
+    /// The frame the dialog asked for; `None` lets the optimizer of a video with sound infer it.
+    pub orientation: Option<VideoOrientation>,
+}
+
 /// One optimized clip prompt with the safety verdict for the request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VideoOptimize {
     /// English prompt for the video model.
     pub prompt: String,
     pub nsfw_result: NsfwResult,
+    /// Frame the prompt was composed for; `None` when the optimizer did not return one.
+    pub orientation: Option<VideoOrientation>,
 }
 
 #[derive(Debug, Error)]
@@ -33,6 +73,8 @@ struct VideoOptimizePayload {
     nsfw_result: NsfwResult,
     #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    orientation: Option<String>,
 }
 
 /// `sound` picks the MiniMax-H3 prompt instead of the FastFrames one; both share the schema.
@@ -47,11 +89,11 @@ const fn optimizer_prompt_name(sound: bool) -> &'static str {
 pub fn render_video_optimizer_messages(
     request: &str,
     brief: &str,
-    sound: bool,
+    target: VideoPromptTarget,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     openplotva_prompts::render_messages(
-        optimizer_prompt_name(sound),
-        &video_optimizer_template_data(request, brief),
+        optimizer_prompt_name(target.sound),
+        &video_optimizer_template_data(request, brief, target),
     )
 }
 
@@ -59,16 +101,17 @@ pub fn render_video_optimizer_messages_with(
     prompts: &openplotva_prompts::PromptStore,
     request: &str,
     brief: &str,
-    sound: bool,
+    target: VideoPromptTarget,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     prompts.render_messages(
-        optimizer_prompt_name(sound),
-        &video_optimizer_template_data(request, brief),
+        optimizer_prompt_name(target.sound),
+        &video_optimizer_template_data(request, brief, target),
     )
 }
 
-/// The brief is shown only when it adds something to the request.
-fn video_optimizer_template_data(request: &str, brief: &str) -> Value {
+/// The brief is shown only when it adds something to the request. The requested frame goes
+/// to the user message, so the system prompt stays the same for every request.
+fn video_optimizer_template_data(request: &str, brief: &str, target: VideoPromptTarget) -> Value {
     let request = request.trim();
     let brief = brief.trim();
     let (request, brief) = if request.is_empty() {
@@ -78,11 +121,32 @@ fn video_optimizer_template_data(request: &str, brief: &str) -> Value {
     } else {
         (request, brief)
     };
-    json!({ "request": request, "brief": brief })
+    let frame = target
+        .orientation
+        .filter(|_| target.sound)
+        .map_or("", VideoOrientation::as_str);
+    json!({ "request": request, "brief": brief, "frame": frame })
 }
 
+/// A video with sound also returns its frame, before the prompt written for it.
 #[must_use]
-pub fn video_optimizer_schema() -> Value {
+pub fn video_optimizer_schema(sound: bool) -> Value {
+    if sound {
+        return json!({
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "the request, copied" },
+                "orientation": { "type": "string", "enum": ["landscape", "portrait"] },
+                "nsfw_result": { "type": "string", "enum": ["safe", "adult", "forbidden"] },
+                "prompt": {
+                    "type": "string",
+                    "description": "the three MiniMax-H3 fields, 90-170 words in total"
+                }
+            },
+            "required": ["input", "orientation", "nsfw_result", "prompt"],
+            "additionalProperties": false
+        });
+    }
     json!({
         "type": "object",
         "properties": {
@@ -107,6 +171,10 @@ pub fn decode_video_optimize_payload(content: &str) -> Result<VideoOptimize, Vid
     Ok(VideoOptimize {
         prompt,
         nsfw_result: payload.nsfw_result,
+        orientation: payload
+            .orientation
+            .as_deref()
+            .and_then(VideoOrientation::parse),
     })
 }
 
@@ -119,7 +187,7 @@ mod tests {
         let messages = render_video_optimizer_messages(
             "@plotva_bot сделай видео: корги на сёрфе",
             "A corgi surfing a wave at sunset",
-            false,
+            VideoPromptTarget::default(),
         )
         .expect("render");
 
@@ -139,7 +207,10 @@ mod tests {
         let messages = render_video_optimizer_messages(
             "бабушка зовёт внука есть пирожки",
             "Grandma calls her grandson to eat pies",
-            true,
+            VideoPromptTarget {
+                sound: true,
+                orientation: None,
+            },
         )
         .expect("render");
 
@@ -158,10 +229,49 @@ mod tests {
     }
 
     #[test]
+    fn the_requested_frame_goes_to_the_user_message_of_a_video_with_sound_only() {
+        let target = |sound| VideoPromptTarget {
+            sound,
+            orientation: Some(VideoOrientation::Portrait),
+        };
+        let movie = render_video_optimizer_messages("кот на крыше", "", target(true))
+            .expect("render a video with sound");
+        assert_eq!(movie[1].content, "Request: кот на крыше\nFrame: portrait");
+        let inferred = render_video_optimizer_messages(
+            "кот на крыше",
+            "",
+            VideoPromptTarget {
+                sound: true,
+                orientation: None,
+            },
+        )
+        .expect("render without a frame");
+        assert_eq!(
+            inferred[0].content, movie[0].content,
+            "the system prompt does not change"
+        );
+        assert_eq!(inferred[1].content, "Request: кот на крыше");
+        let clip = render_video_optimizer_messages("кот на крыше", "", target(false))
+            .expect("render a silent clip");
+        assert_eq!(clip[1].content, "Request: кот на крыше");
+    }
+
+    #[test]
+    fn only_videos_with_sound_ask_the_optimizer_for_a_frame() {
+        assert_eq!(
+            video_optimizer_schema(true)["required"],
+            json!(["input", "orientation", "nsfw_result", "prompt"])
+        );
+        assert!(video_optimizer_schema(false)["properties"]["orientation"].is_null());
+    }
+
+    #[test]
     fn a_brief_equal_to_the_request_or_alone_is_shown_once() {
         for (request, brief) in [("кот и снег", "кот и снег"), ("", "кот и снег")]
         {
-            let messages = render_video_optimizer_messages(request, brief, false).expect("render");
+            let messages =
+                render_video_optimizer_messages(request, brief, VideoPromptTarget::default())
+                    .expect("render");
             assert_eq!(messages[1].content, "Request: кот и снег");
         }
     }
@@ -177,8 +287,17 @@ mod tests {
             VideoOptimize {
                 prompt: "A grey cat yawns.".to_owned(),
                 nsfw_result: NsfwResult::Safe,
+                orientation: None,
             }
         );
+        let vertical = decode_video_optimize_payload(
+            r#"{"input": "кот для сторис", "orientation": "Portrait", "nsfw_result": "safe", "prompt": "A cat."}"#,
+        )
+        .expect("decode a video with sound");
+        assert_eq!(vertical.orientation, Some(VideoOrientation::Portrait));
+        let odd = decode_video_optimize_payload(r#"{"orientation": "square", "prompt": "A cat."}"#)
+            .expect("decode an unknown frame");
+        assert_eq!(odd.orientation, None);
 
         let unknown = decode_video_optimize_payload(r#"{"prompt": "Rain on a window."}"#)
             .expect("decode without a verdict");

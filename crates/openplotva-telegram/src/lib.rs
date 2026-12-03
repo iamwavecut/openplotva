@@ -377,6 +377,18 @@ pub const PRIVATE_COMMANDS: &[CommandSpec] = &[
         description: "Оформить VIP-подписку",
     },
     CommandSpec {
+        command: "draw",
+        description: "Нарисовать картинку",
+    },
+    CommandSpec {
+        command: "video",
+        description: "Сгенерировать видео (со звуком для VIP)",
+    },
+    CommandSpec {
+        command: "gif",
+        description: "Сгенерировать гифку",
+    },
+    CommandSpec {
         command: "song",
         description: "Сгенерировать песню (VIP)",
     },
@@ -394,6 +406,18 @@ pub const GROUP_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "vip",
         description: "Оформить VIP-подписку",
+    },
+    CommandSpec {
+        command: "draw",
+        description: "Нарисовать картинку",
+    },
+    CommandSpec {
+        command: "video",
+        description: "Сгенерировать видео (со звуком для VIP)",
+    },
+    CommandSpec {
+        command: "gif",
+        description: "Сгенерировать гифку",
     },
     CommandSpec {
         command: "song",
@@ -426,6 +450,18 @@ pub const GROUP_ADMIN_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "vip",
         description: "Оформить VIP-подписку",
+    },
+    CommandSpec {
+        command: "draw",
+        description: "Нарисовать картинку",
+    },
+    CommandSpec {
+        command: "video",
+        description: "Сгенерировать видео (со звуком для VIP)",
+    },
+    CommandSpec {
+        command: "gif",
+        description: "Сгенерировать гифку",
     },
     CommandSpec {
         command: "song",
@@ -757,14 +793,26 @@ mod tests {
                 .iter()
                 .map(|command| command.command)
                 .collect::<Vec<_>>(),
-            ["reset", "help", "settings", "vip", "song", "donate"]
+            [
+                "reset", "help", "settings", "vip", "draw", "video", "gif", "song", "donate"
+            ]
         );
         assert_eq!(
             GROUP_COMMANDS
                 .iter()
                 .map(|command| command.command)
                 .collect::<Vec<_>>(),
-            ["help", "vip", "song", "donate", "checkin", "delete_drawing"]
+            [
+                "help",
+                "vip",
+                "draw",
+                "video",
+                "gif",
+                "song",
+                "donate",
+                "checkin",
+                "delete_drawing"
+            ]
         );
         assert_eq!(
             GROUP_ADMIN_COMMANDS
@@ -775,6 +823,9 @@ mod tests {
                 "reset",
                 "help",
                 "vip",
+                "draw",
+                "video",
+                "gif",
                 "song",
                 "donate",
                 "checkin",

@@ -300,9 +300,12 @@ pub struct VideoRequest {
     /// Short clip title in the user's language.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caption: String,
-    /// `make_movie` render quality: "high" (more detail, about twice the time) or empty.
+    /// Render quality of a video with sound: "high" (more detail, slower) or empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quality: String,
+    /// Frame of a video with sound: "portrait" (vertical) or empty for landscape.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub orientation: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -545,6 +548,7 @@ const INLINE_TOOL_ARG_KEYS: &[&str] = &[
     "caption",
     "topic",
     "quality",
+    "orientation",
     "file_id",
     "file_ids",
     "query",
@@ -687,6 +691,8 @@ const GENERATE_SONG_ARGS: &[ToolArgSpec] = &[
     },
 ];
 
+/// `make_video` and `make_movie` share their arguments: the bot, not the tool name, decides
+/// between a video with sound and a silent clip.
 const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
     ToolArgSpec {
         name: "prompt",
@@ -702,16 +708,20 @@ const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
                   politeness. Start with a capital letter. Never include technical instructions \
                   or details added for generation.",
     },
-];
-
-const MAKE_MOVIE_ARGS: &[ToolArgSpec] = &[
-    MAKE_VIDEO_ARGS[0],
-    MAKE_VIDEO_ARGS[1],
+    ToolArgSpec {
+        name: "orientation",
+        required: false,
+        description: "\"portrait\" for a vertical video: the user asks for a vertical, upright, \
+                  9:16, portrait or phone-screen video, or the video is for Stories, Reels, \
+                  TikTok, Shorts or another vertical feed, in the latest message or earlier in the \
+                  conversation. \"landscape\" only when the user asks for a horizontal or \
+                  widescreen video. Omit it otherwise: videos are landscape by default.",
+    },
     ToolArgSpec {
         name: "quality",
         required: false,
-        description: "\"high\" only when the user explicitly asks for a more detailed or higher-quality \
-                  video; it takes about twice as long. Omit it otherwise.",
+        description: "\"high\" only when the user explicitly asks for a more detailed, sharper or \
+                  higher-quality video with sound; it takes about twice as long. Omit it otherwise.",
     },
 ];
 
@@ -949,11 +959,11 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         name: STEP_MAKE_VIDEO,
-        summary: "Generate a short silent video clip (a GIF-like animation) from a text description.",
-        when_to_use: "Use when the latest user message asks for a GIF, animation, silent clip or \
-                      moving picture (гифка, анимация, оживи), or for a video or clip when the user \
-                      is not VIP or explicitly wants no sound. It makes one continuous five-second \
-                      shot without sound from text only; it cannot animate an attached picture.",
+        summary: "Generate a GIF: a short silent video clip from a text description.",
+        when_to_use: "Use when the latest user message asks for a GIF (гифка, gif) or explicitly \
+                      for a clip without sound. For any other video request call make_movie. It \
+                      makes one continuous five-second shot from text only; it cannot animate an \
+                      attached picture.",
         result: "Schedules video generation and ENDS your turn; the clip arrives asynchronously. \
                  Call it without accompanying text or a promise to make the clip: text alongside \
                  a tool call is not published.",
@@ -962,19 +972,19 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         name: STEP_MAKE_MOVIE,
-        summary: "Generate a five-second video with sound (speech, effects, music) from a text \
-                  description. VIP only.",
-        when_to_use: "Use when a VIP user's latest message asks for a video, clip or short film \
-                      (видео, ролик, клип, фильм, сгенерируй видео), and always when the clip needs \
-                      sound: speech, dialogue, singing, music or sound effects. Pass any line the \
-                      user wants spoken verbatim in prompt. For a user without VIP it is refused; \
-                      offer make_video (a silent clip) instead. It renders from text only; it cannot \
-                      animate an attached picture.",
+        summary: "Generate a five-second video from a text description: with sound (speech, \
+                  effects, music) for VIP users, a silent GIF-like clip for other users.",
+        when_to_use: "Use when the latest user message asks for a video, clip, short film, \
+                      animation or moving picture (видео, ролик, клип, фильм, анимация, \
+                      сгенерируй видео) and does not ask for a GIF. Call it for every user: the \
+                      bot checks VIP itself and makes a silent clip for users without VIP. Pass \
+                      any line the user wants spoken verbatim in prompt. It renders from text \
+                      only; it cannot animate an attached picture.",
         result: "Schedules video generation and ENDS your turn; the video arrives asynchronously. \
                  Call it without accompanying text or a promise to make the video: text alongside \
                  a tool call is not published.",
         continuation: ToolContinuation::MayTerminateOnSuccess,
-        args: MAKE_MOVIE_ARGS,
+        args: MAKE_VIDEO_ARGS,
     },
     ToolSpec {
         name: STEP_UNDERSTAND_MEDIA,
@@ -1447,6 +1457,12 @@ fn tool_argument_schema(arg: &ToolArgSpec) -> Value {
                 "enum".to_owned(),
                 json!(["day", "hours", "messages", "since"]),
             );
+        }
+        "orientation" => {
+            schema.insert("enum".to_owned(), json!(["landscape", "portrait"]));
+        }
+        "quality" => {
+            schema.insert("enum".to_owned(), json!(["standard", "high"]));
         }
         _ => {}
     }
@@ -2708,6 +2724,9 @@ pub struct ToolStep {
     /// Render quality of a video with sound: "high" or empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quality: String,
+    /// Frame of a video: "portrait", "landscape" or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub orientation: String,
     /// Vision attachment handle.
     #[serde(default, rename = "file_id", skip_serializing_if = "String::is_empty")]
     pub file_id: String,
@@ -5188,6 +5207,9 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
     if let Some(value) = lookup("quality") {
         step.quality = value;
     }
+    if let Some(value) = lookup("orientation") {
+        step.orientation = value;
+    }
     if let Some(value) = lookup("file_id") {
         step.file_id = value;
     }
@@ -5444,6 +5466,7 @@ fn normalize_and_validate_step(mut step: ToolStep) -> Result<ToolStep, ToolParse
     step.caption = sanitize_tool_text(&step.caption);
     step.topic = sanitize_tool_text(&step.topic);
     step.quality = sanitize_tool_text(&step.quality);
+    step.orientation = sanitize_tool_text(&step.orientation);
     step.file_id = sanitize_tool_text(&step.file_id);
     step.file_ids = step
         .file_ids
@@ -5517,6 +5540,7 @@ fn step_contains_protocol_sentinel_argument(step: &ToolStep) -> bool {
         step.prompt.as_str(),
         step.topic.as_str(),
         step.quality.as_str(),
+        step.orientation.as_str(),
         step.file_id.as_str(),
         step.query.as_str(),
         step.url.as_str(),

@@ -2411,12 +2411,12 @@ where
     }
 
     /// Write the video model's prompt for a clip from the user's `request` and the dialog's
-    /// `brief`: FastFrames for a silent clip, MiniMax-H3 for a video with `sound`.
+    /// `brief`: FastFrames for a silent clip, MiniMax-H3 for a video with sound.
     pub async fn optimize_video_prompt(
         &self,
         request: &str,
         brief: &str,
-        sound: bool,
+        target: openplotva_media::video::VideoPromptTarget,
         on_status: &mut (dyn FnMut(StatusUpdate) + Send),
     ) -> Result<openplotva_media::video::VideoOptimize, AifarmMediaOptimizerError> {
         if request.trim().is_empty() && brief.trim().is_empty() {
@@ -2424,10 +2424,10 @@ where
         }
         let messages = match self.client.prompt_store() {
             Some(prompts) => openplotva_media::video::render_video_optimizer_messages_with(
-                prompts, request, brief, sound,
+                prompts, request, brief, target,
             )?,
             None => {
-                openplotva_media::video::render_video_optimizer_messages(request, brief, sound)?
+                openplotva_media::video::render_video_optimizer_messages(request, brief, target)?
             }
         }
         .into_iter()
@@ -2441,7 +2441,7 @@ where
                 AifarmStructuredJsonRequest {
                     name: openplotva_media::video::VIDEO_OPTIMIZER_TOOL_NAME.to_owned(),
                     messages,
-                    schema: openplotva_media::video::video_optimizer_schema(),
+                    schema: openplotva_media::video::video_optimizer_schema(target.sound),
                     max_tokens: aifarm_optimizer_max_tokens(1),
                     temperature: 0.3,
                     ..AifarmStructuredJsonRequest::default()
