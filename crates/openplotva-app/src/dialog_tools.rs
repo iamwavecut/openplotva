@@ -3141,19 +3141,20 @@ fn draw_image_attachments(req: &DrawRequest) -> Result<Vec<ChatAttachment>, Stri
     validate_image_edit_sources(selected_image_attachments(&req.context, &req.file_ids)?)
 }
 
-/// Pictures a video starts from and ends on: at most two, from `file_ids` or else from the
-/// current message and its quote.
+/// Pictures a video starts from and ends on: at most two, from `file_ids` or else the first two
+/// of the current message and its quote.
 fn video_frame_attachments(req: &VideoRequest) -> Result<Vec<ChatAttachment>, String> {
-    let frames: Vec<ChatAttachment> = selected_image_attachments(&req.context, &req.file_ids)?
+    let mut frames: Vec<ChatAttachment> = selected_image_attachments(&req.context, &req.file_ids)?
         .into_iter()
         .filter(|image| image.kind.trim() == "image")
         .collect();
-    if frames.len() > MAX_VIDEO_FRAMES {
+    if frames.len() > MAX_VIDEO_FRAMES && !req.file_ids.is_empty() {
         return Err(format!(
             "a video starts from one picture or runs from a first to a last picture; {} were given",
             frames.len()
         ));
     }
+    frames.truncate(MAX_VIDEO_FRAMES);
     Ok(frames)
 }
 
@@ -5905,7 +5906,7 @@ mod tests {
         toolbox
             .make_movie(request(Vec::new(), &["old-b", "old-a"]))
             .await?;
-        let refused = toolbox
+        toolbox
             .make_movie(request(
                 vec![
                     picture("a", "message"),
@@ -5915,6 +5916,9 @@ mod tests {
                 &[],
             ))
             .await?;
+        let refused = toolbox
+            .make_movie(request(Vec::new(), &["old-a", "old-b", "attached"]))
+            .await;
 
         let recorded = scheduler.0.lock().expect("videos");
         let ids = |index: usize| {
@@ -5930,7 +5934,14 @@ mod tests {
             [("old-b", "old-b-file"), ("old-a", "old-a-file")],
             "file_ids keep their order: first frame, then last"
         );
-        assert_eq!(recorded.len(), 2, "three pictures are not scheduled");
+        assert_eq!(
+            ids(2),
+            [("a", "a-file"), ("b", "b-file")],
+            "the first two attached pictures"
+        );
+        assert_eq!(recorded.len(), 3, "three named pictures are not scheduled");
+        drop(recorded);
+        let refused = refused?;
         assert_eq!(
             refused.error.as_ref().map(|error| error.code.as_str()),
             Some("make_movie_frames_invalid")
