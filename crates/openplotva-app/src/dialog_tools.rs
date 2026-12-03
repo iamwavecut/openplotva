@@ -21,12 +21,13 @@ use openplotva_dialog::{
     verbatim_draw_caption, verbatim_video_caption,
 };
 use openplotva_history::{StoredSummary, SummaryContent};
+use openplotva_media::video::VideoOrientation;
 use openplotva_taskman::{
-    DEFAULT_PRIORITY, HIGHEST_PRIORITY, IMAGE_REGULAR_QUEUE_NAME, IMAGE_VIP_PRIORITY,
-    IMAGE_VIP_QUEUE_NAME, ImageEditJobParams, ImageGenJobParams, InMemoryTaskQueue,
-    MUSIC_VIP_QUEUE_NAME, MusicGenJobParams, VideoGenJobParams, fallback_queue_time_estimate,
-    format_duration_ru, format_go_duration, new_image_edit_job_at, new_image_gen_job_at,
-    new_music_gen_job_at, new_video_gen_job_at,
+    ADMIN_COMMAND_PRIORITY, DEFAULT_PRIORITY, HIGHEST_PRIORITY, IMAGE_REGULAR_QUEUE_NAME,
+    IMAGE_VIP_PRIORITY, IMAGE_VIP_QUEUE_NAME, ImageEditJobParams, ImageGenJobParams,
+    InMemoryTaskQueue, MUSIC_VIP_QUEUE_NAME, MusicGenJobParams, VideoGenJobParams,
+    fallback_queue_time_estimate, format_duration_ru, format_go_duration, new_image_edit_job_at,
+    new_image_gen_job_at, new_music_gen_job_at, new_video_gen_job_at,
 };
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
@@ -724,6 +725,8 @@ pub struct DrawImageScheduleRequest {
     pub seed: String,
     /// Readable caption; stored independently from the technical generation prompt.
     pub original_prompt: String,
+    /// Asked with an admin shortcut: the job jumps every queue.
+    pub admin_command: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -928,10 +931,14 @@ pub struct VideoScheduleRequest {
     pub caption: String,
     /// The user's message that asked for the clip.
     pub message_text: String,
-    /// A video with sound (VIP only) instead of a silent clip.
-    pub sound: bool,
-    /// Sampling steps of a video with sound (4 for "high" quality); 0 keeps the farm's default.
+    /// Sampling steps if the clip becomes a video with sound (4 for "high" quality); 0 keeps
+    /// the farm's default.
     pub steps: u8,
+    /// Frame of a video with sound: "portrait", "landscape" or empty to let the optimizer
+    /// infer it.
+    pub orientation: String,
+    /// Asked with an admin shortcut: the job jumps every queue.
+    pub admin_command: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -954,15 +961,12 @@ pub enum VideoScheduleRejection {
     GenerationRateLimited,
     /// Enqueue throttled by the task-enqueue rate limit.
     RateLimited,
-    /// A video with sound was requested by a user without VIP.
-    VipOnly,
 }
 
 impl VideoScheduleRejection {
     #[must_use]
     pub const fn reason_code(self) -> &'static str {
         match self {
-            Self::VipOnly => "vip_only",
             Self::VideoNotAllowed => "video_not_allowed",
             Self::ActiveLimit => "active_job_limit",
             Self::GenerationRateLimited => "generation_rate_limited",
@@ -985,11 +989,30 @@ impl VideoScheduleRejection {
             Self::RateLimited => {
                 "Слишком много запросов подряд, сработал лимит очереди. Задача не поставлена в очередь."
             }
-            Self::VipOnly => {
-                "Видео со звуком доступно только VIP-пользователям, у пользователя нет VIP-подписки. Видео не поставлено в очередь. Можно предложить беззвучный ролик (make_video)."
-            }
         }
     }
+}
+
+/// A VIP gets a video with sound unless the message asks for a GIF or a clip without sound;
+/// everyone else gets a silent clip. The bot decides, whichever video tool the model called.
+fn video_with_sound(has_vip: bool, message_text: &str) -> bool {
+    has_vip && !asks_for_silent_clip(message_text)
+}
+
+fn asks_for_silent_clip(message_text: &str) -> bool {
+    let text = message_text.to_lowercase();
+    let gif_word = text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        (word.starts_with("gif") && !word.starts_with("gift"))
+            || word.starts_with("гиф")
+            || word.starts_with("гіф")
+            || word.starts_with("беззвуч")
+            || word == "silent"
+            || word == "muted"
+    });
+    gif_word
+        || ["без звука", "no sound", "without sound"]
+            .iter()
+            .any(|phrase| text.contains(phrase))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1408,7 +1431,7 @@ impl ImageScheduler for TaskmanDialogToolAdapter {
                 Some(vip_status) => vip_status.is_draw_image_vip(request.user_id).await,
                 None => false,
             };
-            let plan = image_gen_queue_plan(has_vip && !request.agent_gift);
+            let plan = image_gen_queue_plan(has_vip && !request.agent_gift, request.admin_command);
             if self
                 .queue
                 .user_active_count(plan.queue_name, request.user_id)
@@ -1563,6 +1586,7 @@ impl SongScheduler for TaskmanDialogToolAdapter {
             let reference_file_unique_id =
                 song_reference_unique_id(&request.reference_file_unique_id, &request.message_meta);
             let is_gift = request.message_meta.agent_gift;
+            let admin_command = request.message_meta.admin_command;
             let mut meta = serde_json::to_value(request.message_meta).unwrap_or_else(|_| json!({}));
             crate::music_jobs::SongJobMeta {
                 request_text: request.message_text.trim().to_owned(),
@@ -1598,7 +1622,9 @@ impl SongScheduler for TaskmanDialogToolAdapter {
             .with_name("music")
             .with_priority(HIGHEST_PRIORITY);
 
-            if is_gift {
+            if admin_command {
+                job.priority = ADMIN_COMMAND_PRIORITY;
+            } else if is_gift {
                 job.priority = openplotva_taskman::DEFAULT_PRIORITY;
             }
             if self
@@ -1654,10 +1680,8 @@ impl VideoScheduler for TaskmanDialogToolAdapter {
                 Some(vip_status) => vip_status.is_draw_image_vip(request.user_id).await,
                 None => false,
             };
-            if request.sound && !has_vip {
-                return Ok(not_scheduled_video(VideoScheduleRejection::VipOnly));
-            }
-            let plan = image_gen_queue_plan(has_vip);
+            let sound = video_with_sound(has_vip, &request.message_text);
+            let plan = image_gen_queue_plan(has_vip, request.admin_command);
             if self
                 .queue
                 .user_active_count(plan.queue_name, request.user_id)
@@ -1701,12 +1725,17 @@ impl VideoScheduler for TaskmanDialogToolAdapter {
                     request_text: request.message_text.trim().to_owned(),
                     brief: request.brief,
                     caption: request.caption,
-                    sound: request.sound,
-                    steps: request.steps,
+                    sound,
+                    steps: if sound { request.steps } else { 0 },
+                    orientation: if sound {
+                        request.orientation
+                    } else {
+                        String::new()
+                    },
                 },
                 OffsetDateTime::now_utc(),
             )
-            .with_name(if request.sound { "movie" } else { "video" })
+            .with_name(if sound { "movie" } else { "video" })
             .with_priority(plan.priority);
             let queue_position = self.image_queue_position(plan);
             match self.assign_image_job(plan.queue_name, job, plan.max_active_jobs) {
@@ -1812,7 +1841,7 @@ impl TaskmanDialogToolAdapter {
             return Ok(not_scheduled_draw(DrawImageScheduleRejection::VipOnly));
         }
 
-        let plan = image_gen_queue_plan(true);
+        let plan = image_gen_queue_plan(true, request.admin_command);
         let prompt = request.prompt.trim().to_owned();
         let chat_id = request.chat_id;
         let user_id = request.user_id;
@@ -2037,7 +2066,15 @@ struct ImageGenQueuePlan {
     max_active_jobs: usize,
 }
 
-fn image_gen_queue_plan(has_vip: bool) -> ImageGenQueuePlan {
+/// An admin shortcut runs in the VIP queue ahead of every other job.
+fn image_gen_queue_plan(has_vip: bool, admin_command: bool) -> ImageGenQueuePlan {
+    if admin_command {
+        return ImageGenQueuePlan {
+            queue_name: IMAGE_VIP_QUEUE_NAME,
+            priority: ADMIN_COMMAND_PRIORITY,
+            max_active_jobs: 10,
+        };
+    }
     if has_vip {
         return ImageGenQueuePlan {
             queue_name: IMAGE_VIP_QUEUE_NAME,
@@ -2264,7 +2301,7 @@ fn draw_rate_limit_response_text(limit_msg: &str, has_vip: bool) -> String {
         return limit_msg.trim().to_owned();
     }
     format!(
-        "{}\n\nПриобретите VIP-подписку c помощью /vip и получите:\n⚡ Приоритетное выполнение запросов вне очереди\n🔄 Вдвое увеличенные лимиты на рисование\n🖼️ Изображения лучшего качества с меньшей цензурой\n🎵 Генерацию песен по команде /song\n🚀 Доступ к новым функциям и фичам (в разработке)",
+        "{}\n\nПриобретите VIP-подписку c помощью /vip и получите:\n⚡ Приоритетное выполнение запросов вне очереди\n🔄 Вдвое увеличенные лимиты на рисование\n🖼️ Изображения лучшего качества с меньшей цензурой\n🎵 Генерацию песен по команде /song\n🎬 Видео со звуком по команде /video\n🚀 Доступ к новым функциям и фичам (в разработке)",
         limit_msg.trim()
     )
 }
@@ -2586,14 +2623,13 @@ impl<RatesFetcherT, RatesDispatcherT, TranslatorT>
         self
     }
 
-    /// `make_video` (a silent clip) and `make_movie` (a video with sound, VIP only) share the
-    /// clip scheduler; the refusal codes name the tool the model called.
+    /// `make_video` and `make_movie` share the clip scheduler, which decides between a video
+    /// with sound and a silent clip; the refusal codes name the tool the model called.
     async fn schedule_dialog_video(
         &self,
         req: VideoRequest,
-        sound: bool,
+        tool: &'static str,
     ) -> Result<ToolResult, ToolboxError> {
-        let tool = if sound { "make_movie" } else { "make_video" };
         let Some(scheduler) = self.video_scheduler.as_deref() else {
             return Ok(ToolResult::failed(
                 format!("{tool}_unavailable"),
@@ -2610,8 +2646,12 @@ impl<RatesFetcherT, RatesDispatcherT, TranslatorT>
             caption: verbatim_video_caption(&req.context.message_meta)
                 .unwrap_or_else(|| sanitize_tool_text(&req.caption)),
             message_text: req.context.message_text,
-            sound,
-            steps: if sound && req.quality == "high" { 4 } else { 0 },
+            steps: if req.quality == "high" { 4 } else { 0 },
+            orientation: VideoOrientation::parse(&req.orientation)
+                .map(VideoOrientation::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            admin_command: req.context.message_meta.admin_command,
         };
         match scheduler.schedule_video(request).await {
             Ok(result) => Ok(dialog_make_video_tool_result(&result, tool)),
@@ -2829,6 +2869,7 @@ where
                 aspect_ratio: sanitize_tool_text(&req.aspect_ratio),
                 seed: sanitize_tool_text(&req.seed),
                 original_prompt: sanitize_tool_text(&req.caption),
+                admin_command: req.context.message_meta.admin_command,
             };
             if let Some(caption) = verbatim_draw_caption(&req.context.message_meta)
                 && (!request_has_image_attachment(&request) || request.original_prompt.is_empty())
@@ -2894,11 +2935,11 @@ where
     }
 
     fn make_video<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
-        Box::pin(self.schedule_dialog_video(req, false))
+        Box::pin(self.schedule_dialog_video(req, openplotva_dialog::STEP_MAKE_VIDEO))
     }
 
     fn make_movie<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
-        Box::pin(self.schedule_dialog_video(req, true))
+        Box::pin(self.schedule_dialog_video(req, openplotva_dialog::STEP_MAKE_MOVIE))
     }
 
     fn understand_media<'a>(&'a self, req: VisionRequest) -> ToolboxFuture<'a> {
@@ -4800,6 +4841,7 @@ mod tests {
                 aspect_ratio: "16:9".to_owned(),
                 seed: "42".to_owned(),
                 original_prompt: "Объединённые картинки".to_owned(),
+                admin_command: false,
             }]
         );
         Ok(())
@@ -5429,9 +5471,17 @@ mod tests {
             brief: "A grey cat catches a snowflake".to_owned(),
             caption: "Кот и снежинка".to_owned(),
             message_text: " !видео кот ловит снежинку ".to_owned(),
-            sound: false,
             steps: 0,
+            orientation: String::new(),
+            admin_command: false,
         }
+    }
+
+    fn scheduled_video_params(queue: &InMemoryTaskQueue) -> VideoGenJobParams {
+        let records = queue.records();
+        assert_eq!(records.len(), 1);
+        openplotva_taskman::video_gen_job_params_from_payload(&records[0].job.data)
+            .expect("video job params")
     }
 
     fn queued_drawing(user_id: i64, message_id: i32) -> openplotva_taskman::StatelessJobItem {
@@ -5482,6 +5532,7 @@ mod tests {
                 caption: "Кот и снежинка".to_owned(),
                 sound: false,
                 steps: 0,
+                orientation: String::new(),
             })
         );
         assert_eq!(
@@ -5594,59 +5645,209 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn taskman_dialog_tool_adapter_queues_vip_videos_with_sound() -> Result<(), ToolboxError>
-    {
+    async fn schedule_video_as(
+        vip: bool,
+        request: VideoScheduleRequest,
+    ) -> Result<(Arc<InMemoryTaskQueue>, VideoScheduleResult), ToolboxError> {
         let queue = Arc::new(InMemoryTaskQueue::new());
         let adapter = TaskmanDialogToolAdapter::new(Arc::clone(&queue))
             .with_video_permission(Arc::new(VideoPermissionStub(true)))
-            .with_draw_image_vip_status(Arc::new(DrawImageVipStatusStub::new(true)));
+            .with_draw_image_vip_status(Arc::new(DrawImageVipStatusStub::new(vip)));
+        let result = adapter.schedule_video(request).await?;
+        Ok((queue, result))
+    }
 
-        let scheduled = adapter
-            .schedule_video(VideoScheduleRequest {
-                sound: true,
-                steps: 4,
-                ..video_request(11)
-            })
+    #[tokio::test]
+    async fn vip_video_requests_become_videos_with_sound_with_their_steps_and_frame()
+    -> Result<(), ToolboxError> {
+        for text in [
+            "!видео кот ловит снежинку",
+            "Плотва, сделай анимацию: кот ловит снежинку",
+            "/video котик для тиктока",
+            "сделай видео-подарок маме, a gift for mom",
+        ] {
+            let (queue, scheduled) = schedule_video_as(
+                true,
+                VideoScheduleRequest {
+                    message_text: text.to_owned(),
+                    steps: 4,
+                    orientation: "portrait".to_owned(),
+                    ..video_request(11)
+                },
+            )
             .await?;
-
-        assert_eq!(scheduled.status, "scheduled");
-        let records = queue.records();
-        assert_eq!(records[0].queue_name, IMAGE_VIP_QUEUE_NAME);
-        let params = openplotva_taskman::video_gen_job_params_from_payload(&records[0].job.data)
-            .map_err(|error| Box::new(error) as ToolboxError)?;
-        assert!(params.sound);
-        assert_eq!(params.steps, 4);
+            assert_eq!(scheduled.status, "scheduled", "{text}");
+            let records = queue.records();
+            assert_eq!(records[0].queue_name, IMAGE_VIP_QUEUE_NAME);
+            assert_eq!(records[0].job.title, "movie");
+            let params = scheduled_video_params(&queue);
+            assert!(params.sound, "{text}");
+            assert_eq!(params.steps, 4);
+            assert_eq!(params.orientation, "portrait");
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn taskman_dialog_tool_adapter_refuses_videos_with_sound_without_vip()
-    -> Result<(), ToolboxError> {
-        let queue = Arc::new(InMemoryTaskQueue::new());
-        let adapter = TaskmanDialogToolAdapter::new(Arc::clone(&queue))
-            .with_video_permission(Arc::new(VideoPermissionStub(true)))
-            .with_draw_image_vip_status(Arc::new(DrawImageVipStatusStub::new(false)));
-
-        let refused = adapter
-            .schedule_video(VideoScheduleRequest {
-                sound: true,
-                ..video_request(11)
-            })
+    async fn a_vip_who_asks_for_a_gif_or_no_sound_gets_a_silent_clip() -> Result<(), ToolboxError> {
+        for text in [
+            "/gif кот ловит снежинку",
+            "Плотва, сделай гифку с котом",
+            "видео без звука: кот ловит снежинку",
+            "make a silent clip of a cat",
+            "беззвучный ролик с котом",
+            "make a GIF of a cat",
+        ] {
+            let (queue, scheduled) = schedule_video_as(
+                true,
+                VideoScheduleRequest {
+                    message_text: text.to_owned(),
+                    steps: 4,
+                    orientation: "portrait".to_owned(),
+                    ..video_request(11)
+                },
+            )
             .await?;
+            assert_eq!(scheduled.status, "scheduled", "{text}");
+            assert_eq!(queue.records()[0].job.title, "video");
+            let params = scheduled_video_params(&queue);
+            assert!(!params.sound, "{text}");
+            assert_eq!(params.steps, 0, "steps apply only to a video with sound");
+            assert_eq!(params.orientation, "", "FastFrames renders landscape only");
+        }
+        Ok(())
+    }
 
-        assert_eq!(refused.rejection, Some(VideoScheduleRejection::VipOnly));
-        assert!(queue.records().is_empty());
-        let result = dialog_make_video_tool_result(&refused, "make_movie");
-        assert_eq!(result.status, TOOL_RESULT_STATUS_FAILED);
+    #[tokio::test]
+    async fn users_without_vip_get_a_silent_clip_for_any_video_request() -> Result<(), ToolboxError>
+    {
+        for text in [
+            "/video кот",
+            "сгенерируй видео со звуком: кот поёт",
+            "!кино кот",
+        ] {
+            let (queue, scheduled) = schedule_video_as(
+                false,
+                VideoScheduleRequest {
+                    message_text: text.to_owned(),
+                    steps: 4,
+                    orientation: "portrait".to_owned(),
+                    ..video_request(11)
+                },
+            )
+            .await?;
+            assert_eq!(scheduled.status, "scheduled", "{text}");
+            assert_eq!(scheduled.rejection, None);
+            assert_eq!(queue.records()[0].queue_name, IMAGE_REGULAR_QUEUE_NAME);
+            let params = scheduled_video_params(&queue);
+            assert!(!params.sound, "{text}");
+            assert_eq!((params.steps, params.orientation.as_str()), (0, ""));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_admin_shortcut_puts_every_generation_ahead_of_all_queues()
+    -> Result<(), ToolboxError> {
+        let (queue, scheduled) = schedule_video_as(
+            false,
+            VideoScheduleRequest {
+                admin_command: true,
+                ..video_request(11)
+            },
+        )
+        .await?;
+        assert_eq!(scheduled.status, "scheduled");
+        let records = queue.records();
+        assert_eq!(records[0].queue_name, IMAGE_VIP_QUEUE_NAME);
+        assert_eq!(records[0].job.priority, ADMIN_COMMAND_PRIORITY);
         assert_eq!(
-            result
-                .data
-                .as_ref()
-                .and_then(|data| data["reason"].as_str()),
-            Some("vip_only")
+            image_gen_queue_plan(true, true).priority,
+            ADMIN_COMMAND_PRIORITY
+        );
+        assert_eq!(
+            image_gen_queue_plan(true, false).priority,
+            IMAGE_VIP_PRIORITY
+        );
+        assert_eq!(
+            image_gen_queue_plan(false, false).priority,
+            DEFAULT_PRIORITY
         );
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct VideoSchedulerRecorder(Mutex<Vec<VideoScheduleRequest>>);
+
+    impl VideoScheduler for VideoSchedulerRecorder {
+        fn schedule_video<'a>(&'a self, request: VideoScheduleRequest) -> ScheduleVideoFuture<'a> {
+            self.0.lock().expect("videos").push(request);
+            Box::pin(async {
+                Ok(VideoScheduleResult {
+                    status: "scheduled".to_owned(),
+                    job_id: Some(1),
+                    ..VideoScheduleResult::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn both_video_tools_hand_quality_frame_and_admin_flag_to_the_scheduler()
+    -> Result<(), ToolboxError> {
+        let scheduler = Arc::new(VideoSchedulerRecorder::default());
+        let toolbox = toolbox(None).with_video_scheduler(scheduler.clone());
+        let request = |quality: &str, orientation: &str| VideoRequest {
+            context: ToolContext {
+                message_meta: ChatMessageMeta {
+                    admin_command: true,
+                    ..ChatMessageMeta::default()
+                },
+                ..context()
+            },
+            prompt: "A cat dances".to_owned(),
+            caption: "Кот танцует".to_owned(),
+            quality: quality.to_owned(),
+            orientation: orientation.to_owned(),
+        };
+        toolbox.make_video(request("high", "portrait")).await?;
+        toolbox.make_movie(request("", "square")).await?;
+        let recorded = scheduler.0.lock().expect("videos");
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|request| (
+                    request.steps,
+                    request.orientation.as_str(),
+                    request.admin_command
+                ))
+                .collect::<Vec<_>>(),
+            [(4, "portrait", true), (0, "", true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn silent_clip_wording_is_recognized_in_any_case_and_language() {
+        for text in [
+            "GIF с котом",
+            "гифон",
+            "гіфку",
+            "без звука",
+            "Without sound",
+            "/gif@plotva_bot кот",
+        ] {
+            assert!(asks_for_silent_clip(text), "{text}");
+        }
+        for text in [
+            "видео с котом",
+            "a gift video",
+            "анимация",
+            "giraffe",
+            "звук погромче",
+        ] {
+            assert!(!asks_for_silent_clip(text), "{text}");
+        }
     }
 
     #[test]
@@ -6756,7 +6957,7 @@ mod tests {
         );
         assert_eq!(
             blocked.message,
-            "Вы часто повторяете этот запрос. Попробуйте снова через 1 мин.\n\nПриобретите VIP-подписку c помощью /vip и получите:\n⚡ Приоритетное выполнение запросов вне очереди\n🔄 Вдвое увеличенные лимиты на рисование\n🖼️ Изображения лучшего качества с меньшей цензурой\n🎵 Генерацию песен по команде /song\n🚀 Доступ к новым функциям и фичам (в разработке)"
+            "Вы часто повторяете этот запрос. Попробуйте снова через 1 мин.\n\nПриобретите VIP-подписку c помощью /vip и получите:\n⚡ Приоритетное выполнение запросов вне очереди\n🔄 Вдвое увеличенные лимиты на рисование\n🖼️ Изображения лучшего качества с меньшей цензурой\n🎵 Генерацию песен по команде /song\n🎬 Видео со звуком по команде /video\n🚀 Доступ к новым функциям и фичам (в разработке)"
         );
         assert_eq!(rate_limit.checks(), vec![("castle".to_owned(), 42, false)]);
         assert!(rate_limit.grows().is_empty());

@@ -9,7 +9,10 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use openplotva_llm::aifarm::AifarmHttpTransport;
 use openplotva_llm::retry::{FailureReason, retryable_reason_from_message};
-use openplotva_media::{NsfwResult, video::VideoOptimize};
+use openplotva_media::{
+    NsfwResult,
+    video::{VideoOptimize, VideoOrientation, VideoPromptTarget},
+};
 use openplotva_server::ACTION_SEND_VIDEO;
 use openplotva_taskman::{
     InMemoryTaskQueue, TaskQueueWorkItem, VideoGenJobParams, video_gen_job_params_from_payload,
@@ -22,8 +25,8 @@ use openplotva_telegram::{
 use time::OffsetDateTime;
 
 use crate::image_jobs::{
-    AifarmDrawApiImageGenerator, DrawApiVideo, ImageGenerationError, ImageJobTelegramSender,
-    build_image_generation_caption,
+    AifarmDrawApiImageGenerator, DrawApiVideo, DrawApiVideoOptions, ImageGenerationError,
+    ImageJobTelegramSender, build_image_generation_caption,
 };
 use crate::permissions::{ChatPermissionPolicy, ChatPermissionStore};
 use crate::telegram_activity::{TelegramActivityAction, TelegramActivityPulse};
@@ -33,12 +36,13 @@ const VIDEO_FILE_NAME: &str = "video.mp4";
 pub type VideoJobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait VideoPromptOptimizer: Send + Sync {
-    /// `sound` selects the MiniMax-H3 prompt (speech, soundscape, music) over FastFrames'.
+    /// `target.sound` selects the MiniMax-H3 prompt (speech, soundscape, music) over
+    /// FastFrames'; its optimizer also returns the frame it composed for.
     fn optimize_video_prompt<'a>(
         &'a self,
         request: &'a str,
         brief: &'a str,
-        sound: bool,
+        target: VideoPromptTarget,
     ) -> VideoJobFuture<'a, Result<VideoOptimize, String>>;
 }
 
@@ -47,11 +51,11 @@ impl VideoPromptOptimizer for crate::media::RoutedMediaPromptOptimizer {
         &'a self,
         request: &'a str,
         brief: &'a str,
-        sound: bool,
+        target: VideoPromptTarget,
     ) -> VideoJobFuture<'a, Result<VideoOptimize, String>> {
         Box::pin(async move {
             crate::media::RoutedMediaPromptOptimizer::optimize_video_prompt(
-                self, request, brief, sound,
+                self, request, brief, target,
             )
             .await
             .map_err(|error| format!("video prompt optimizer: {error}"))
@@ -59,16 +63,43 @@ impl VideoPromptOptimizer for crate::media::RoutedMediaPromptOptimizer {
     }
 }
 
+/// What the farm renders: a silent FastFrames clip, or a MiniMax-H3 video with sound and its
+/// options, where zero steps and landscape keep the farm's defaults.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VideoRender {
+    pub sound: bool,
+    pub steps: u8,
+    pub orientation: VideoOrientation,
+}
+
+impl VideoRender {
+    fn endpoint(&self) -> &'static str {
+        if self.sound {
+            crate::image_jobs::AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME
+        } else {
+            crate::image_jobs::AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME
+        }
+    }
+
+    fn options(&self) -> DrawApiVideoOptions {
+        if !self.sound {
+            return DrawApiVideoOptions::default();
+        }
+        DrawApiVideoOptions {
+            steps: (self.steps > 0).then_some(self.steps),
+            orientation: (self.orientation == VideoOrientation::Portrait)
+                .then_some(VideoOrientation::Portrait.as_str()),
+        }
+    }
+}
+
 pub trait VideoGenerator: Send + Sync {
-    /// Render one clip; `job_id` makes the farm submission idempotent. `sound` renders a
-    /// video with sound (MiniMax-H3, `steps` 2 or 4, 0 for the farm default) instead of a
-    /// silent clip (FastFrames).
+    /// Render one clip; `job_id` makes the farm submission idempotent.
     fn generate_video<'a>(
         &'a self,
         prompt: &'a str,
         job_id: i64,
-        sound: bool,
-        steps: u8,
+        render: VideoRender,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>>;
 }
 
@@ -80,18 +111,12 @@ where
         &'a self,
         prompt: &'a str,
         job_id: i64,
-        sound: bool,
-        steps: u8,
+        render: VideoRender,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
         Box::pin(async move {
-            let steps = (sound && steps > 0).then_some(steps);
-            let endpoint = if sound {
-                crate::image_jobs::AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME
-            } else {
-                crate::image_jobs::AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME
-            };
+            let (endpoint, options) = (render.endpoint(), render.options());
             let first = self
-                .generate_video_with_job_id(endpoint, prompt, steps, &format!("video-{job_id}"))
+                .generate_video_with_job_id(endpoint, prompt, options, &format!("video-{job_id}"))
                 .await;
             let error = match first {
                 Err(error) if video_render_retryable(&error) => error,
@@ -105,7 +130,7 @@ where
             self.generate_video_with_job_id(
                 endpoint,
                 prompt,
-                steps,
+                options,
                 &format!("video-{job_id}-retry"),
             )
             .await
@@ -115,12 +140,15 @@ where
 }
 
 /// A second farm job can render the clip when the first one met a draw-api server error
-/// (a worker that died is loaded again) or an unreachable farm; a bad request, a safety
-/// refusal or a watchdog timeout ends the clip.
+/// (a worker that died is loaded again), an unreachable farm or a result lost in transfer; a
+/// bad request, a safety refusal or a watchdog timeout ends the clip.
 fn video_render_retryable(error: &ImageGenerationError) -> bool {
     let ImageGenerationError::Provider(message) = error else {
         return false;
     };
+    if message.starts_with(crate::image_jobs::DRAW_API_RESULT_LOST) {
+        return true;
+    }
     let server_error = message
         .split("draw-api status ")
         .skip(1)
@@ -260,6 +288,7 @@ where
         delivery: VideoDelivery,
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>> {
         Box::pin(async move {
+            let uploaded_bytes = delivery.video.bytes.len();
             let sent = if delivery.sound {
                 let method = video_method(&delivery)?;
                 crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
@@ -269,11 +298,35 @@ where
                 crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
                     .await
             };
-            sent.map_err(|error| format!("send video: {error}"))?
-                .map(|message| i32::try_from(message.id).ok())
-                .map_err(|error| format!("send video: {error}"))
+            let message = sent
+                .map_err(|error| format!("send video: {error}"))?
+                .map_err(|error| format!("send video: {error}"))?;
+            log_stored_clip(&message, uploaded_bytes);
+            Ok(i32::try_from(message.id).ok())
         })
     }
+}
+
+/// What Telegram stored for an upload: the same size means it kept the file as sent, and
+/// `qualities` counts the versions it transcoded besides the original.
+fn log_stored_clip(message: &carapax::types::Message, uploaded_bytes: usize) {
+    let (kind, stored_bytes, qualities) = match &message.data {
+        carapax::types::MessageData::Video(video) => (
+            "video",
+            video.data.file_size,
+            video.data.qualities.as_ref().map_or(0, Vec::len),
+        ),
+        carapax::types::MessageData::Animation(animation) => ("animation", animation.file_size, 0),
+        _ => return,
+    };
+    tracing::info!(
+        message_id = message.id,
+        kind,
+        uploaded_bytes,
+        stored_bytes,
+        qualities,
+        "Telegram stored the clip"
+    );
 }
 
 fn upload_request(delivery: &VideoDelivery) -> UploadMessageRequest {
@@ -374,8 +427,16 @@ where
     effects
         .signal_progress(params.chat_id, params.message_id)
         .await;
+    let requested_orientation = VideoOrientation::parse(&params.orientation);
     let optimized = optimizer
-        .optimize_video_prompt(&params.request_text, &params.brief, params.sound)
+        .optimize_video_prompt(
+            &params.request_text,
+            &params.brief,
+            VideoPromptTarget {
+                sound: params.sound,
+                orientation: requested_orientation,
+            },
+        )
         .await?;
     if optimized.nsfw_result == NsfwResult::Forbidden {
         let message_id = effects
@@ -386,8 +447,15 @@ where
             .await;
         return Ok(VideoJobOutcome::Blocked { message_id });
     }
+    let render = VideoRender {
+        sound: params.sound,
+        steps: params.steps,
+        orientation: requested_orientation
+            .or(optimized.orientation)
+            .unwrap_or_default(),
+    };
     let video = generator
-        .generate_video(&optimized.prompt, job_id, params.sound, params.steps)
+        .generate_video(&optimized.prompt, job_id, render)
         .await?;
     let adult = optimized.nsfw_result == NsfwResult::Adult;
     let message_id = effects
@@ -549,16 +617,29 @@ mod tests {
 
     use super::*;
 
-    struct FixedOptimizer(Result<VideoOptimize, String>);
+    struct FixedOptimizer {
+        result: Result<VideoOptimize, String>,
+        targets: Mutex<Vec<VideoPromptTarget>>,
+    }
+
+    impl FixedOptimizer {
+        fn new(result: Result<VideoOptimize, String>) -> Self {
+            Self {
+                result,
+                targets: Mutex::default(),
+            }
+        }
+    }
 
     impl VideoPromptOptimizer for FixedOptimizer {
         fn optimize_video_prompt<'a>(
             &'a self,
             _request: &'a str,
             _brief: &'a str,
-            _sound: bool,
+            target: VideoPromptTarget,
         ) -> VideoJobFuture<'a, Result<VideoOptimize, String>> {
-            let result = self.0.clone();
+            self.targets.lock().expect("targets").push(target);
+            let result = self.result.clone();
             Box::pin(async move { result })
         }
     }
@@ -566,7 +647,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingGenerator {
         prompts: Mutex<Vec<(String, i64)>>,
-        sound: Mutex<Vec<bool>>,
+        renders: Mutex<Vec<VideoRender>>,
         fail: bool,
     }
 
@@ -575,14 +656,13 @@ mod tests {
             &'a self,
             prompt: &'a str,
             job_id: i64,
-            sound: bool,
-            _steps: u8,
+            render: VideoRender,
         ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
             self.prompts
                 .lock()
                 .expect("prompts")
                 .push((prompt.to_owned(), job_id));
-            self.sound.lock().expect("sound").push(sound);
+            self.renders.lock().expect("renders").push(render);
             let fail = self.fail;
             Box::pin(async move {
                 if fail {
@@ -667,9 +747,10 @@ mod tests {
     const BLOCKED_MESSAGE_ID: i32 = 502;
 
     fn optimized(nsfw_result: NsfwResult) -> FixedOptimizer {
-        FixedOptimizer(Ok(VideoOptimize {
+        FixedOptimizer::new(Ok(VideoOptimize {
             prompt: "A grey cat catches a snowflake.".to_owned(),
             nsfw_result,
+            orientation: None,
         }))
     }
 
@@ -685,6 +766,7 @@ mod tests {
             caption: "Кот и снежинка".to_owned(),
             sound: false,
             steps: 0,
+            orientation: String::new(),
         }
     }
 
@@ -869,7 +951,7 @@ mod tests {
         let effects = RecordingEffects::default();
         let poll = run_next(
             &queue,
-            &FixedOptimizer(Err("video prompt optimizer: all attempts failed".to_owned())),
+            &FixedOptimizer::new(Err("video prompt optimizer: all attempts failed".to_owned())),
             &RecordingGenerator::default(),
             &effects,
         )
@@ -972,10 +1054,98 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, Ok(VideoJobOutcome::Delivered { .. })));
-        assert_eq!(generator.sound.lock().expect("sound").as_slice(), [true]);
+        assert_eq!(
+            generator.renders.lock().expect("renders").as_slice(),
+            [VideoRender {
+                sound: true,
+                ..VideoRender::default()
+            }]
+        );
         let sent = effects.sent.lock().expect("sent");
         assert_eq!(sent.len(), 1);
         assert!(sent[0].sound);
+    }
+
+    async fn rendered_orientation(
+        requested: &str,
+        inferred: Option<VideoOrientation>,
+        sound: bool,
+    ) -> (VideoPromptTarget, VideoRender) {
+        let optimizer = FixedOptimizer::new(Ok(VideoOptimize {
+            prompt: "A fox runs through snow.".to_owned(),
+            nsfw_result: NsfwResult::Safe,
+            orientation: inferred,
+        }));
+        let generator = RecordingGenerator::default();
+        execute_video_gen_job(
+            &optimizer,
+            &generator,
+            &RecordingEffects::default(),
+            &VideoGenJobParams {
+                sound,
+                steps: 4,
+                orientation: requested.to_owned(),
+                ..params()
+            },
+            9,
+            true,
+        )
+        .await
+        .expect("delivered");
+        let target = optimizer.targets.lock().expect("targets")[0];
+        let render = generator.renders.lock().expect("renders")[0];
+        (target, render)
+    }
+
+    #[tokio::test]
+    async fn the_dialog_frame_wins_and_the_optimizer_fills_it_in_when_the_dialog_gave_none() {
+        use VideoOrientation::{Landscape, Portrait};
+
+        let (target, render) = rendered_orientation("portrait", Some(Landscape), true).await;
+        assert_eq!(
+            target.orientation,
+            Some(Portrait),
+            "the optimizer composes for it"
+        );
+        assert_eq!(render.orientation, Portrait);
+
+        let (target, render) = rendered_orientation("", Some(Portrait), true).await;
+        assert_eq!(target.orientation, None, "the optimizer infers the frame");
+        assert_eq!(render.orientation, Portrait);
+
+        let (_, render) = rendered_orientation("", None, true).await;
+        assert_eq!(render.orientation, Landscape, "landscape by default");
+        assert_eq!(
+            render.options(),
+            DrawApiVideoOptions {
+                steps: Some(4),
+                orientation: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_clip_sends_no_video_options() {
+        let (target, render) =
+            rendered_orientation("portrait", Some(VideoOrientation::Portrait), false).await;
+        assert!(!target.sound);
+        assert_eq!(render.options(), DrawApiVideoOptions::default());
+        assert_eq!(
+            render.endpoint(),
+            crate::image_jobs::AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME
+        );
+        let portrait_movie = VideoRender {
+            sound: true,
+            steps: 0,
+            orientation: VideoOrientation::Portrait,
+        };
+        assert_eq!(
+            portrait_movie.options(),
+            DrawApiVideoOptions {
+                steps: None,
+                orientation: Some("portrait"),
+            }
+        );
     }
 
     #[test]

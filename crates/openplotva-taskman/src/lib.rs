@@ -23,6 +23,8 @@ pub const HIGHEST_PRIORITY: Priority = 4;
 pub const ASR_PRIORITY: Priority = HIGHEST_PRIORITY + 2;
 pub const IMAGE_VIP_PRIORITY: Priority = HIGHEST_PRIORITY + 1;
 pub const TRANSACTION_PRIORITY: Priority = ASR_PRIORITY + 2;
+/// An admin `!` shortcut and the generation it asks for run ahead of every other job.
+pub const ADMIN_COMMAND_PRIORITY: Priority = TRANSACTION_PRIORITY + 1;
 pub const LOW_PRIORITY: Priority = -2;
 pub const LOWEST_PRIORITY: Priority = -4;
 pub const ACCELERATOR_PRIORITY_AGING_INTERVAL_SECONDS: i64 = 5 * 60;
@@ -515,6 +517,8 @@ pub struct VideoGenJobParams {
     pub sound: bool,
     /// Sampling steps of a video with sound (2 or 4); 0 keeps the farm's default.
     pub steps: u8,
+    /// Frame of a video with sound: "portrait", or empty for the farm's landscape default.
+    pub orientation: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2850,6 +2854,7 @@ pub fn new_music_gen_job_at(
 const VIDEO_JOB_CAPTION_META_KEY: &str = "caption";
 const VIDEO_JOB_SOUND_META_KEY: &str = "sound";
 const VIDEO_JOB_STEPS_META_KEY: &str = "steps";
+const VIDEO_JOB_ORIENTATION_META_KEY: &str = "orientation";
 
 #[must_use]
 pub fn new_video_gen_job_at(
@@ -2899,6 +2904,9 @@ fn video_job_meta(params: &VideoGenJobParams) -> serde_json::Value {
     if params.steps > 0 {
         meta[VIDEO_JOB_STEPS_META_KEY] = serde_json::Value::from(params.steps);
     }
+    if !params.orientation.is_empty() {
+        meta[VIDEO_JOB_ORIENTATION_META_KEY] = serde_json::Value::from(params.orientation.as_str());
+    }
     meta
 }
 
@@ -2942,6 +2950,13 @@ pub fn video_gen_job_params_from_payload(
         .image_data
         .as_ref()
         .ok_or(VideoGenJobPayloadError::MissingVideoData)?;
+    let meta_text = |key: &str| {
+        clip.meta
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     Ok(VideoGenJobParams {
         chat_id: telegram_data.chat_id,
         message_id: telegram_data.message_id,
@@ -2950,12 +2965,7 @@ pub fn video_gen_job_params_from_payload(
         thread_id: telegram_data.thread_message_id,
         request_text: clip.original_text.clone(),
         brief: clip.prompt.clone(),
-        caption: clip
-            .meta
-            .get(VIDEO_JOB_CAPTION_META_KEY)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        caption: meta_text(VIDEO_JOB_CAPTION_META_KEY),
         sound: clip
             .meta
             .get(VIDEO_JOB_SOUND_META_KEY)
@@ -2967,6 +2977,7 @@ pub fn video_gen_job_params_from_payload(
             .and_then(serde_json::Value::as_u64)
             .and_then(|steps| u8::try_from(steps).ok())
             .unwrap_or(0),
+        orientation: meta_text(VIDEO_JOB_ORIENTATION_META_KEY),
     })
 }
 
@@ -5111,6 +5122,7 @@ mod tests {
             caption: "Бабушка".to_owned(),
             sound: true,
             steps: 4,
+            orientation: "portrait".to_owned(),
             ..VideoGenJobParams::default()
         };
         let movie = new_video_gen_job_at(params.clone(), now);
@@ -5123,6 +5135,7 @@ mod tests {
             VideoGenJobParams {
                 sound: false,
                 steps: 0,
+                orientation: String::new(),
                 ..params
             },
             now,

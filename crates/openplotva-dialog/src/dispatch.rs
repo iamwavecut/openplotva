@@ -120,11 +120,8 @@ pub async fn dispatch_dialog_tool(
                 context: meta.clone(),
                 prompt,
                 caption: step.caption.clone(),
-                quality: if movie {
-                    step.quality.trim().to_lowercase()
-                } else {
-                    String::new()
-                },
+                quality: step.quality.trim().to_lowercase(),
+                orientation: step.orientation.trim().to_lowercase(),
             };
             if movie {
                 toolbox.make_movie(request).await
@@ -610,44 +607,73 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MovieRecorder(Mutex<Vec<(String, String)>>);
+    struct MovieRecorder(Mutex<Vec<(&'static str, String, String, String)>>);
 
     impl DialogToolbox for MovieRecorder {
+        fn make_video<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
+            self.0.lock().expect("movies").push((
+                STEP_MAKE_VIDEO,
+                req.prompt,
+                req.quality,
+                req.orientation,
+            ));
+            Box::pin(async { Ok(ToolResult::default()) })
+        }
+
         fn make_movie<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
-            self.0
-                .lock()
-                .expect("movies")
-                .push((req.prompt, req.quality));
+            self.0.lock().expect("movies").push((
+                STEP_MAKE_MOVIE,
+                req.prompt,
+                req.quality,
+                req.orientation,
+            ));
             Box::pin(async { Ok(ToolResult::default()) })
         }
     }
 
     #[test]
-    fn make_movie_passes_the_brief_and_the_requested_quality() {
+    fn both_video_tools_pass_the_brief_quality_and_orientation() {
         let toolbox = MovieRecorder::default();
         let meta = ToolContext {
             message_text: "сгенерируй видео: бабушка печёт пирожки".to_owned(),
             ..ToolContext::default()
         };
-        for quality in ["", " High "] {
+        for (tool, quality, orientation) in [
+            (STEP_MAKE_MOVIE, "", ""),
+            (STEP_MAKE_MOVIE, " High ", " Portrait "),
+            (STEP_MAKE_VIDEO, "high", "portrait"),
+        ] {
             poll_ready(dispatch_dialog_tool(
                 &toolbox,
                 &meta,
                 &ToolStep {
-                    step: STEP_MAKE_MOVIE.to_owned(),
+                    step: tool.to_owned(),
                     prompt: "Grandma bakes pies".to_owned(),
                     caption: "Бабушка и пирожки".to_owned(),
                     quality: quality.to_owned(),
+                    orientation: orientation.to_owned(),
                     ..ToolStep::default()
                 },
             ))
             .expect("dispatch");
         }
+        let brief = || "Grandma bakes pies".to_owned();
         assert_eq!(
             toolbox.0.lock().expect("movies").as_slice(),
             [
-                ("Grandma bakes pies".to_owned(), String::new()),
-                ("Grandma bakes pies".to_owned(), "high".to_owned()),
+                (STEP_MAKE_MOVIE, brief(), String::new(), String::new()),
+                (
+                    STEP_MAKE_MOVIE,
+                    brief(),
+                    "high".to_owned(),
+                    "portrait".to_owned()
+                ),
+                (
+                    STEP_MAKE_VIDEO,
+                    brief(),
+                    "high".to_owned(),
+                    "portrait".to_owned()
+                ),
             ]
         );
         let empty = poll_ready(dispatch_dialog_tool(

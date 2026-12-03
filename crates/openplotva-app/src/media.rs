@@ -183,13 +183,13 @@ impl MediaPromptOptimizer for RoutedMediaPromptOptimizer {
 }
 
 impl RoutedMediaPromptOptimizer {
-    /// Write the FastFrames prompt for a clip over the media optimizer route. Only
+    /// Write the video model's prompt for a clip over the media optimizer route. Only
     /// OpenAI-compatible attempts serve it.
     pub async fn optimize_video_prompt(
         &self,
         request: &str,
         brief: &str,
-        sound: bool,
+        target: openplotva_media::video::VideoPromptTarget,
     ) -> Result<VideoOptimize, MediaPromptOptimizerError> {
         let request = request.to_owned();
         let brief = brief.to_owned();
@@ -216,7 +216,7 @@ impl RoutedMediaPromptOptimizer {
                             AifarmStructuredJsonGenerator::new(cfg).with_prompt_store(prompt_store);
                         let mut ignore_status = |_status: StatusUpdate| {};
                         optimizer
-                            .optimize_video_prompt(&request, &brief, sound, &mut ignore_status)
+                            .optimize_video_prompt(&request, &brief, target, &mut ignore_status)
                             .await
                             .map_err(|err| MediaPromptOptimizerError::Provider(err.to_string()))
                     }

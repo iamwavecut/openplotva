@@ -244,6 +244,10 @@ pub struct ChatMessageMeta {
     /// Server-granted permission for one spontaneous gift; never copied from a tool argument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_gift: bool,
+    /// Set by the bot when a configured admin used a `!` shortcut: the generation it asks
+    /// for jumps every queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_command: bool,
 
     #[serde(default, rename = "type", skip_serializing_if = "String::is_empty")]
     pub message_type: String,

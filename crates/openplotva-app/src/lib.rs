@@ -4957,9 +4957,12 @@ async fn start_runtime_workers(
             ))
             .with_task_enqueue_rate_limit(task_enqueue_rate_limit.clone()),
         );
-        let random_dialog_effects = Arc::new(dialog_messages::RandomDialogDispatcherEffects::new(
-            Arc::clone(&dispatcher_queue_for_updates),
-        ));
+        let random_dialog_effects = Arc::new(
+            dialog_messages::RandomDialogDispatcherEffects::new(Arc::clone(
+                &dispatcher_queue_for_updates,
+            ))
+            .with_telegram(telegram.clone()),
+        );
         let terminal = Arc::new(RuntimeUnhandledUpdateHandler);
         let dialog_terminal = Arc::new(
             dialog_messages::DialogMessageUpdateHandler::new(

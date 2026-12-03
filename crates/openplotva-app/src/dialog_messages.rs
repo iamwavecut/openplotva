@@ -12,14 +12,16 @@ use openplotva_core::{
 };
 use openplotva_dialog::PROVIDER_AIFARM;
 use openplotva_taskman::{
-    DIALOG_AIFARM_QUEUE_NAME, DialogJobParams, HIGH_PRIORITY, InMemoryTaskQueue, TEXT_QUEUE_NAME,
-    TaskQueueSchedule, clean_unicode_non_printables, new_dialog_job_at,
+    ADMIN_COMMAND_PRIORITY, DIALOG_AIFARM_QUEUE_NAME, DialogJobParams, HIGH_PRIORITY,
+    InMemoryTaskQueue, TEXT_QUEUE_NAME, TaskQueueSchedule, clean_unicode_non_printables,
+    new_dialog_job_at,
 };
 use openplotva_telegram::{
-    ChatRef, DispatcherQueue, OutboundBuildError, PhotoMessageRequest, PhotoSource,
-    ReplyMessageRef, ReplyParametersPlan, StickerMessageRequest, TelegramClient,
-    TelegramOutboundMethod, TelegramOutboundMethodKind, TelegramOutboundResponse,
-    TextMessageRequest,
+    ChatRef, DeleteMessageRequest, DispatcherQueue, OutboundBuildError, PhotoMessageRequest,
+    PhotoSource, ReplyMessageRef, ReplyParametersPlan, StickerMessageRequest,
+    TELEGRAM_PARSE_MODE_HTML, TelegramClient, TelegramOutboundMethod, TelegramOutboundMethodKind,
+    TelegramOutboundResponse, TextMessageRequest, build_delete_message_method,
+    escape_telegram_html_text,
 };
 use openplotva_updates::{
     FetcherMessageContext, HistoryTextEntry, build_fetcher_message_context,
@@ -215,6 +217,14 @@ pub struct DirectDrawFailurePlan {
     pub restriction_notice: DirectSongNoticePlan,
 }
 
+/// Usage hint for a generation command sent without a subject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandUsageHintPlan {
+    pub notice: DirectSongNoticePlan,
+    /// The empty command message; deleted where the bot may delete it.
+    pub command_message: DeleteMessageRequest,
+}
+
 /// Boxed future returned by direct song notice side effects.
 pub type DirectSongNoticeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 /// Boxed future returned by direct draw failure side effects.
@@ -231,6 +241,13 @@ pub trait DirectSongNoticeEffects: Send + Sync {
         &'a self,
         _plan: DirectDrawFailurePlan,
     ) -> DirectDrawFailureFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_command_usage_hint<'a>(
+        &'a self,
+        _plan: CommandUsageHintPlan,
+    ) -> DirectSongNoticeFuture<'a> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -799,6 +816,9 @@ impl crate::dialog_tools::ImageFallbackNoticeSender for DrawQueueNoticeDispatche
 pub struct RandomDialogDispatcherEffects {
     queue: Arc<DispatcherQueue>,
     next_virtual_id: VirtualIdFactory,
+    /// Deletes an empty command message directly: the bot may lack the right, and a
+    /// refused delete must not wait in the outbound queue.
+    telegram: Option<TelegramClient>,
 }
 
 impl RandomDialogDispatcherEffects {
@@ -808,7 +828,15 @@ impl RandomDialogDispatcherEffects {
         Self {
             queue,
             next_virtual_id: monotonic_virtual_id_factory("random-dialog-vmsg"),
+            telegram: None,
         }
+    }
+
+    /// Delete empty command messages through this client.
+    #[must_use]
+    pub fn with_telegram(mut self, telegram: TelegramClient) -> Self {
+        self.telegram = Some(telegram);
+        self
     }
 
     /// Override virtual-message ID generation for deterministic tests.
@@ -854,6 +882,31 @@ impl RandomDialogEffects for RandomDialogDispatcherEffects {
 }
 
 impl DirectSongNoticeEffects for RandomDialogDispatcherEffects {
+    fn send_command_usage_hint<'a>(
+        &'a self,
+        plan: CommandUsageHintPlan,
+    ) -> DirectSongNoticeFuture<'a> {
+        Box::pin(async move {
+            self.send_direct_song_notice(plan.notice).await?;
+            let Some(telegram) = &self.telegram else {
+                return Ok(());
+            };
+            let method = build_delete_message_method(&plan.command_message)
+                .map_err(|error| error.to_string())?;
+            if let Err(error) =
+                openplotva_telegram::execute_telegram_method(telegram, method.into()).await
+            {
+                tracing::debug!(
+                    chat_id = plan.command_message.chat_id,
+                    message_id = plan.command_message.message_id,
+                    %error,
+                    "empty command message stays: the bot may not delete it"
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn send_direct_song_notice<'a>(
         &'a self,
         plan: DirectSongNoticePlan,
@@ -1136,7 +1189,9 @@ impl DialogMessageScheduler for TaskmanDialogMessageScheduler {
                 user_id: schedule.sender_id,
                 thread_id: schedule.thread_id.unwrap_or_default().into(),
             };
-            if let Some(rate_limit) = self.task_enqueue_rate_limit.as_deref() {
+            // An admin shortcut neither waits for the debounce nor counts against the limit.
+            let admin_command = schedule.meta.admin_command;
+            if !admin_command && let Some(rate_limit) = self.task_enqueue_rate_limit.as_deref() {
                 let report = rate_limit
                     .check_task_enqueue_rate_limit(
                         schedule.chat_id,
@@ -1162,7 +1217,11 @@ impl DialogMessageScheduler for TaskmanDialogMessageScheduler {
                 }
             }
             let now = OffsetDateTime::now_utc();
-            let delay = InMemoryDialogDebounce::delay_or_default(self.debounce_delay);
+            let delay = if admin_command {
+                Duration::ZERO
+            } else {
+                InMemoryDialogDebounce::delay_or_default(self.debounce_delay)
+            };
             let params = DialogJobParams {
                 chat_id: schedule.chat_id,
                 message_id: schedule.message_id,
@@ -1375,6 +1434,8 @@ pub enum DialogMessageUpdateRoute {
     },
     SongMissingTopic,
     ImageEditMissingPrompt,
+    /// A generation command without a subject: the bot showed how to use it.
+    CommandUsageHint,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -1660,12 +1721,11 @@ where
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
+    let admin = config
+        .admin_ids
+        .contains(&resolve_message_sender(Some(message)).id);
     if parsed.is_addressed
-        || is_bang_draw_shortcut(&first_word_lower)
-        || is_bang_song_shortcut(&first_word_lower)
-        || is_song_command_for_bot(message, &first_word_lower, &bot_username)
-        || is_video_shortcut(message, &first_word_lower, &bot_username)
-        || is_movie_shortcut(message, &first_word_lower, &bot_username)
+        || generation_invocation(message, &first_word_lower, &bot_username, admin).is_some()
         || is_search_command_for_bot(message, &first_word_lower, &bot_username)
     {
         return handle_dialog_message_update_or_else_with_image_and_song_notices(
@@ -1811,31 +1871,34 @@ where
     {
         parsed.is_addressed = true;
     }
-    parsed.is_addressed |= is_bang_draw_shortcut(&first_word_lower)
-        || is_video_shortcut(message, &first_word_lower, &bot_username)
-        || is_movie_shortcut(message, &first_word_lower, &bot_username)
-        || direct_song_shortcut_topic(
-            message,
-            parsed.is_addressed,
-            &first_word_lower,
-            &parsed.rest_text,
-            &bot_username,
-        )
-        .is_some();
+    let admin = config.admin_ids.contains(&sender.id);
+    let invocation = generation_invocation(message, &first_word_lower, &bot_username, admin);
+    parsed.is_addressed |= invocation.is_some();
     let parsed = parsed;
     if !parsed.is_addressed {
-        if is_bang_draw_shortcut(&first_word_lower) {
-            return Ok(DialogMessageUpdateRoute::DrawImageScheduled {
-                status: "not_scheduled".to_owned(),
-                no_reply: true,
-            });
-        }
         handle_other(update)
             .await
             .map_err(|error| DialogMessageUpdateError::Downstream {
                 message: error.to_string(),
             })?;
         return Ok(DialogMessageUpdateRoute::Delegated);
+    }
+    if let Some(invocation) = invocation
+        && command_subject_missing(message, &parsed.rest_text)
+    {
+        if let Some(effects) = shortcuts.2
+            && let Err(error) = effects
+                .send_command_usage_hint(command_usage_hint_plan(
+                    message,
+                    chat_id,
+                    message_id,
+                    invocation.command,
+                ))
+                .await
+        {
+            tracing::warn!(chat_id, message_id, %error, "failed to send the command usage hint");
+        }
+        return Ok(DialogMessageUpdateRoute::CommandUsageHint);
     }
 
     let mut context = build_fetcher_message_context(message);
@@ -1861,11 +1924,10 @@ where
             parsed.rest_text.trim().to_owned(),
         ))
     } else if let Some(topic) = direct_song_shortcut_topic(
-        message,
+        invocation,
         parsed.is_addressed,
         &first_word_lower,
         &parsed.rest_text,
-        &bot_username,
     ) {
         Some((
             "generate_song",
@@ -1875,20 +1937,11 @@ where
             ),
             String::new(),
         ))
-    } else if is_video_shortcut(message, &first_word_lower, &bot_username) {
+    } else if let Some(tool) = invocation.and_then(|invocation| invocation.command.video_tool()) {
         Some((
-            openplotva_dialog::STEP_MAKE_VIDEO,
+            tool,
             format!(
-                "Requested tool: make_video. Prompt: {}",
-                parsed.rest_text.trim()
-            ),
-            parsed.rest_text.trim().to_owned(),
-        ))
-    } else if is_movie_shortcut(message, &first_word_lower, &bot_username) {
-        Some((
-            openplotva_dialog::STEP_MAKE_MOVIE,
-            format!(
-                "Requested tool: make_movie. Prompt: {}",
+                "Requested tool: {tool}. Prompt: {}",
                 parsed.rest_text.trim()
             ),
             parsed.rest_text.trim().to_owned(),
@@ -1900,6 +1953,7 @@ where
             &first_word_lower,
             &parsed.rest_text,
             editable,
+            invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Draw),
         )
         .map(|action| match action {
             DirectImageShortcut::Draw(prompt) => (
@@ -1925,6 +1979,8 @@ where
         context.meta.draw_request = draw_request;
         context.meta.annotation.push_str(&format!("\n{intent}"));
     }
+    let admin_shortcut = invocation.is_some_and(|invocation| invocation.admin_shortcut);
+    context.meta.admin_command = admin_shortcut;
 
     if !dialog_context_has_payload(&context) {
         return Ok(DialogMessageUpdateRoute::SkippedEmptyDialogTrigger);
@@ -1956,7 +2012,11 @@ where
             thread_id,
             meta: &context.meta,
             title: "dialog trigger",
-            priority: HIGH_PRIORITY,
+            priority: if admin_shortcut {
+                ADMIN_COMMAND_PRIORITY
+            } else {
+                HIGH_PRIORITY
+            },
             queue_name: &config.queue_name,
             max_output_tokens,
             processing_timeout_seconds: config.processing_timeout_seconds,
@@ -1978,23 +2038,15 @@ where
 }
 
 fn direct_song_shortcut_topic(
-    message: &carapax::types::Message,
+    invocation: Option<GenerationInvocation>,
     is_addressed: bool,
     first_word_lower: &str,
     rest_text: &str,
-    bot_username: &str,
 ) -> Option<String> {
-    let word = first_word_lower.trim();
-    if is_bang_song_shortcut(word) {
-        return Some(rest_text.trim().to_owned());
-    }
-    if is_song_command_for_bot(message, word, bot_username) {
-        return Some(rest_text.trim().to_owned());
-    }
-    if is_addressed && is_plain_song_alias(word) {
-        return Some(rest_text.trim().to_owned());
-    }
-    None
+    let song_command =
+        invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Song);
+    (song_command || (is_addressed && is_plain_song_alias(first_word_lower)))
+        .then(|| rest_text.trim().to_owned())
 }
 
 fn resolve_song_topic(message: &carapax::types::Message, raw_topic: &str) -> Option<String> {
@@ -2040,25 +2092,6 @@ fn trimmed_non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn is_song_command_for_bot(
-    message: &carapax::types::Message,
-    first_word_lower: &str,
-    bot_username: &str,
-) -> bool {
-    let Some(command) = slash_command_parts(first_word_lower) else {
-        return false;
-    };
-    if command.0 != "song" {
-        return false;
-    }
-    if telegram_chat_is_private(&message.chat) {
-        return true;
-    }
-    command
-        .1
-        .is_some_and(|target| target.eq_ignore_ascii_case(bot_username))
-}
-
 fn is_search_command_for_bot(
     message: &carapax::types::Message,
     first_word_lower: &str,
@@ -2087,48 +2120,161 @@ fn slash_command_parts(word: &str) -> Option<(&str, Option<&str>)> {
     Some((name, target))
 }
 
-/// `/video` (with the bot's name in groups), `!video` or `!видео`.
-fn is_video_shortcut(
-    message: &carapax::types::Message,
-    first_word_lower: &str,
-    bot_username: &str,
-) -> bool {
-    let word = first_word_lower.trim();
-    if matches!(word, "!video" | "!видео") {
-        return true;
-    }
-    let Some((command, target)) = slash_command_parts(word) else {
-        return false;
-    };
-    command == "video"
-        && (telegram_chat_is_private(&message.chat)
-            || target.is_some_and(|target| target.eq_ignore_ascii_case(bot_username)))
+/// A generation the user asks for by command or shortcut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GenerationCommand {
+    Draw,
+    Song,
+    /// A video: with sound for VIP users, a silent clip for everyone else.
+    Video,
+    Gif,
 }
 
-/// `/movie` (with the bot's name in groups), `!movie` or `!кино`: a video with sound (VIP).
-fn is_movie_shortcut(
+impl GenerationCommand {
+    /// The video tool the command requests; the scheduler still decides about sound.
+    const fn video_tool(self) -> Option<&'static str> {
+        match self {
+            Self::Video => Some(openplotva_dialog::STEP_MAKE_MOVIE),
+            Self::Gif => Some(openplotva_dialog::STEP_MAKE_VIDEO),
+            Self::Draw | Self::Song => None,
+        }
+    }
+
+    /// What to write after the command, with its leading punctuation, and an example subject.
+    const fn usage(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Draw => (", что нарисовать", "рыжий кот в скафандре на Луне"),
+            Self::Song => (
+                " тему песни (песни доступны с VIP)",
+                "весёлый рок про кота, который ворует сосиски",
+            ),
+            Self::Video => (
+                ", что показать в видео (с VIP — со звуком, без VIP — гифка)",
+                "бабушка достаёт пирожки из печки и зовёт внука к столу",
+            ),
+            Self::Gif => (", что показать в гифке", "кот ловит снежинку"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GenerationInvocation {
+    command: GenerationCommand,
+    /// A configured admin's `!` shortcut: its jobs jump every queue.
+    admin_shortcut: bool,
+}
+
+/// `/draw`, `/song`, `/video` and `/gif` work for everyone (in groups with the bot's name);
+/// the `!` shortcuts only for configured admins.
+fn generation_invocation(
     message: &carapax::types::Message,
     first_word_lower: &str,
     bot_username: &str,
-) -> bool {
+    admin: bool,
+) -> Option<GenerationInvocation> {
     let word = first_word_lower.trim();
-    if matches!(word, "!movie" | "!кино") {
-        return true;
+    if admin && let Some(command) = bang_generation_command(word) {
+        return Some(GenerationInvocation {
+            command,
+            admin_shortcut: true,
+        });
     }
-    let Some((command, target)) = slash_command_parts(word) else {
-        return false;
+    let (name, target) = slash_command_parts(word)?;
+    if !telegram_chat_is_private(&message.chat)
+        && !target.is_some_and(|target| target.eq_ignore_ascii_case(bot_username))
+    {
+        return None;
+    }
+    let command = match name {
+        "draw" => GenerationCommand::Draw,
+        "song" => GenerationCommand::Song,
+        "video" => GenerationCommand::Video,
+        "gif" => GenerationCommand::Gif,
+        _ => return None,
     };
-    command == "movie"
-        && (telegram_chat_is_private(&message.chat)
-            || target.is_some_and(|target| target.eq_ignore_ascii_case(bot_username)))
+    Some(GenerationInvocation {
+        command,
+        admin_shortcut: false,
+    })
+}
+
+fn bang_generation_command(word: &str) -> Option<GenerationCommand> {
+    match word {
+        "!рис" | "!draw" => Some(GenerationCommand::Draw),
+        "!песня" | "!song" => Some(GenerationCommand::Song),
+        "!видео" | "!video" | "!кино" | "!movie" => Some(GenerationCommand::Video),
+        "!гиф" | "!gif" => Some(GenerationCommand::Gif),
+        _ => None,
+    }
+}
+
+/// A command with nothing to generate: no text after it, no reply and no attached media. In a
+/// forum topic every message replies to the topic's first message, which is not a subject.
+fn command_subject_missing(message: &carapax::types::Message, rest_text: &str) -> bool {
+    let replies = match &message.reply_to {
+        Some(TelegramReplyTo::Message(reply)) => message.message_thread_id != Some(reply.id),
+        Some(_) => true,
+        None => false,
+    };
+    rest_text.trim().is_empty()
+        && !replies
+        && openplotva_updates::collect_media_attachments(Some(message), &[]).is_empty()
+}
+
+/// How long the usage hint for an empty command stays in the chat.
+const COMMAND_USAGE_HINT_TTL: Duration = Duration::from_secs(120);
+
+fn command_usage_hint_plan(
+    message: &carapax::types::Message,
+    chat_id: i64,
+    message_id: i32,
+    command: GenerationCommand,
+) -> CommandUsageHintPlan {
+    let typed = fetcher_message_text(message)
+        .split_whitespace()
+        .next()
+        .map(escape_telegram_html_text)
+        .unwrap_or_default();
+    let (subject, example) = command.usage();
+    let chat = ChatRef {
+        direct_messages_topic_id: message
+            .direct_messages_topic
+            .as_ref()
+            .map(|topic| topic.topic_id),
+        id: chat_id,
+        is_forum: message.message_thread_id.is_some(),
+    };
+    let message_thread_id = message.message_thread_id.unwrap_or_default();
+    CommandUsageHintPlan {
+        notice: DirectSongNoticePlan {
+            message: TextMessageRequest {
+                chat: Some(chat),
+                message_thread_id,
+                disable_notification: true,
+                allow_sending_without_reply: Some(true),
+                text: format!(
+                    "Напишите после <code>{typed}</code>{subject}. Например:\n<code>{typed} {example}</code>"
+                ),
+                render_as: TELEGRAM_PARSE_MODE_HTML.to_owned(),
+                reply_markup: None,
+            },
+            reply_to: ReplyMessageRef {
+                message_id: i64::from(message_id),
+                chat,
+                is_topic_message: message.message_thread_id.is_some(),
+                message_thread_id,
+            },
+            delete_after: COMMAND_USAGE_HINT_TTL,
+        },
+        command_message: DeleteMessageRequest {
+            chat_id,
+            message_id: i64::from(message_id),
+        },
+    }
 }
 
 fn is_plain_song_alias(first_word: &str) -> bool {
     matches!(first_word.trim(), "song" | "песня")
-}
-
-fn is_bang_song_shortcut(first_word: &str) -> bool {
-    matches!(first_word.trim(), "!song" | "!песня")
 }
 
 fn telegram_chat_is_private(chat: &TelegramChat) -> bool {
@@ -2220,6 +2366,7 @@ fn direct_image_shortcut(
     first_word_lower: &str,
     rest_text: &str,
     has_edit_target: bool,
+    draw_command: bool,
 ) -> Option<DirectImageShortcut> {
     let edit_text = if rest_text.trim().is_empty() {
         first_word_lower.to_owned()
@@ -2229,7 +2376,7 @@ fn direct_image_shortcut(
     if has_edit_target && let Some(prompt) = parse_edit_command(&edit_text) {
         return Some(DirectImageShortcut::Edit(prompt));
     }
-    if is_bang_draw_shortcut(first_word_lower) {
+    if draw_command {
         return Some(DirectImageShortcut::Draw(rest_text.trim().to_owned()));
     }
     is_addressed
@@ -2421,10 +2568,6 @@ where
         .ok()
         .flatten()
         .is_some_and(|settings| settings.disable_random_reactivity)
-}
-
-fn is_bang_draw_shortcut(first_word: &str) -> bool {
-    matches!(first_word.trim(), "!рис" | "!draw")
 }
 
 fn dialog_context_has_payload(context: &openplotva_updates::FetcherMessageContext) -> bool {
@@ -6798,22 +6941,21 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for (text, tool, draw_request) in [
             ("!song neon rain", "generate_song", ""),
-            ("!song", "generate_song", ""),
             ("/song@plotva_bot neon rain", "generate_song", ""),
             ("@plotva_bot песня про море", "generate_song", ""),
             (
                 "!video кот ловит снежинку",
-                "make_video",
+                "make_movie",
                 "кот ловит снежинку",
             ),
             (
                 "!видео кот ловит снежинку",
-                "make_video",
+                "make_movie",
                 "кот ловит снежинку",
             ),
             (
                 "/video@plotva_bot кот ловит снежинку",
-                "make_video",
+                "make_movie",
                 "кот ловит снежинку",
             ),
             (
@@ -6822,11 +6964,17 @@ mod tests {
                 "бабушка зовёт внука есть пирожки",
             ),
             (
-                "/movie@plotva_bot dog barks at the mailman",
-                "make_movie",
-                "dog barks at the mailman",
+                "/gif@plotva_bot кот ловит снежинку",
+                "make_video",
+                "кот ловит снежинку",
+            ),
+            (
+                "!гиф кот ловит снежинку",
+                "make_video",
+                "кот ловит снежинку",
             ),
             ("!draw red fish", "draw_image", "red fish"),
+            ("/draw@plotva_bot red fish", "draw_image", "red fish"),
             ("@plotva_bot нарисуй рыбу", "draw_image", "рыбу"),
             ("@plotva_bot пожалуйста, нарисуй рыбу", "draw_image", "рыбу"),
             ("@plotva_bot можешь нарисовать рыбу", "draw_image", "рыбу"),
@@ -6862,6 +7010,188 @@ mod tests {
                 scheduler.metas()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bang_shortcuts_are_only_for_admins_and_jump_the_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let not_admin = DialogMessageUpdateConfig {
+            admin_ids: vec![1],
+            ..test_config()
+        };
+        for text in [
+            "!draw red fish",
+            "!рис рыба",
+            "!песня море",
+            "!видео кот",
+            "!кино кот",
+        ] {
+            let scheduler = SchedulerStub::default();
+            let route = handle_dialog_message_update_or_else(
+                &scheduler,
+                &not_admin,
+                group_message_update(text)?,
+                |_| async { Ok::<(), std::io::Error>(()) },
+            )
+            .await?;
+            assert_eq!(route, DialogMessageUpdateRoute::Delegated, "{text}");
+            assert!(scheduler.calls().is_empty(), "{text}");
+        }
+
+        for (text, admin_shortcut) in [
+            ("!draw red fish", true),
+            ("!кино кот", true),
+            ("/draw@plotva_bot red fish", false),
+            ("/video@plotva_bot кот", false),
+        ] {
+            let scheduler = SchedulerStub::default();
+            handle_dialog_message_update_or_else(
+                &scheduler,
+                &test_config(),
+                group_message_update(text)?,
+                |_| async { Err::<(), std::io::Error>(std::io::Error::other("delegated")) },
+            )
+            .await?;
+            assert_eq!(scheduler.metas()[0].admin_command, admin_shortcut, "{text}");
+            assert_eq!(
+                scheduler.priorities(),
+                [if admin_shortcut {
+                    ADMIN_COMMAND_PRIORITY
+                } else {
+                    HIGH_PRIORITY
+                }],
+                "{text}"
+            );
+        }
+
+        let scheduler = SchedulerStub::default();
+        let route = handle_dialog_message_update_or_else(
+            &scheduler,
+            &test_config(),
+            group_message_update("/movie@plotva_bot кот")?,
+            |_| async { Ok::<(), std::io::Error>(()) },
+        )
+        .await?;
+        assert_eq!(route, DialogMessageUpdateRoute::Delegated, "/movie is gone");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_generation_command_shows_how_to_use_it_instead_of_a_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let settings = SettingsStoreStub::with_chat(random_chat_settings(0, false));
+        let rng = RngStub {
+            random_response: 99,
+            obscenifier: 1,
+            obscenify_variant: 0,
+        };
+        for (text, typed) in [
+            ("/video@plotva_bot", "/video@plotva_bot"),
+            ("/gif@plotva_bot", "/gif@plotva_bot"),
+            ("/draw@plotva_bot", "/draw@plotva_bot"),
+            ("/song@plotva_bot   ", "/song@plotva_bot"),
+            ("!кино", "!кино"),
+        ] {
+            let scheduler = SchedulerStub::default();
+            let effects = EffectsStub::default();
+            let route = handle_dialog_or_random_message_update_or_else(
+                &scheduler,
+                &settings,
+                &effects,
+                &rng,
+                &test_config(),
+                group_message_update(text)?,
+                |_| async { Err::<(), std::io::Error>(std::io::Error::other("delegated")) },
+            )
+            .await?;
+            assert_eq!(route, DialogMessageUpdateRoute::CommandUsageHint, "{text}");
+            assert!(scheduler.calls().is_empty(), "{text}");
+            let hints = effects.sent_usage_hints();
+            assert_eq!(hints.len(), 1, "{text}");
+            let hint = &hints[0];
+            assert!(
+                hint.notice
+                    .message
+                    .text
+                    .starts_with(&format!("Напишите после <code>{typed}</code>")),
+                "{text}: {}",
+                hint.notice.message.text
+            );
+            assert!(
+                hint.notice
+                    .message
+                    .text
+                    .contains(&format!("<code>{typed} "))
+            );
+            assert_eq!(hint.notice.delete_after, COMMAND_USAGE_HINT_TTL);
+            assert_eq!(hint.notice.message.allow_sending_without_reply, Some(true));
+            assert_eq!(
+                (
+                    hint.command_message.chat_id,
+                    hint.command_message.message_id
+                ),
+                (-100, 78),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_or_media_gives_an_empty_command_its_subject()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let message =
+            |extra: serde_json::Value| -> Result<carapax::types::Message, serde_json::Error> {
+                let mut value = json!({
+                    "message_id": 77,
+                    "date": 1_710_000_000,
+                    "chat": {"id": 42, "type": "private", "first_name": "Ada"},
+                    "from": {"id": 99, "is_bot": false, "first_name": "Ada"},
+                });
+                value
+                    .as_object_mut()
+                    .expect("message object")
+                    .extend(extra.as_object().expect("extra object").clone());
+                serde_json::from_value(value)
+            };
+        assert!(command_subject_missing(
+            &message(json!({"text": "/video"}))?,
+            ""
+        ));
+        assert!(!command_subject_missing(
+            &message(json!({"text": "/video"}))?,
+            "кот"
+        ));
+        let reply = message(json!({
+            "text": "/video",
+            "reply_to_message": {
+                "message_id": 70,
+                "date": 1_709_999_000,
+                "chat": {"id": 42, "type": "private", "first_name": "Ada"},
+                "text": "кот на крыше"
+            }
+        }))?;
+        assert!(!command_subject_missing(&reply, ""));
+        let topic_root = message(json!({
+            "text": "/video",
+            "message_thread_id": 70,
+            "reply_to_message": {
+                "message_id": 70,
+                "date": 1_709_999_000,
+                "chat": {"id": 42, "type": "private", "first_name": "Ada"},
+                "text": "Видео"
+            }
+        }))?;
+        assert!(
+            command_subject_missing(&topic_root, ""),
+            "the topic's first message is not a subject"
+        );
+        let photo = message(json!({
+            "caption": "/video",
+            "photo": [{"file_id": "f", "file_unique_id": "u", "width": 64, "height": 64}]
+        }))?;
+        assert!(!command_subject_missing(&photo, ""));
         Ok(())
     }
 
@@ -6917,6 +7247,7 @@ mod tests {
     struct SchedulerStub {
         calls: Mutex<Vec<String>>,
         metas: Mutex<Vec<ChatMessageMeta>>,
+        priorities: Mutex<Vec<i32>>,
     }
 
     impl SchedulerStub {
@@ -6926,6 +7257,10 @@ mod tests {
 
         fn metas(&self) -> Vec<ChatMessageMeta> {
             lock(&self.metas).clone()
+        }
+
+        fn priorities(&self) -> Vec<i32> {
+            lock(&self.priorities).clone()
         }
     }
 
@@ -6939,6 +7274,7 @@ mod tests {
             Box::pin(async move {
                 lock(&self.calls).push(schedule.message_text.to_owned());
                 lock(&self.metas).push(schedule.meta.clone());
+                lock(&self.priorities).push(schedule.priority);
                 Ok(DialogMessageScheduleReport {
                     queue_name: schedule.queue_name.to_owned(),
                     delay: Duration::ZERO,
@@ -7636,11 +7972,16 @@ mod tests {
         texts: Mutex<Vec<String>>,
         song_notices: Mutex<Vec<DirectSongNoticePlan>>,
         draw_failures: Mutex<Vec<DirectDrawFailurePlan>>,
+        usage_hints: Mutex<Vec<CommandUsageHintPlan>>,
     }
 
     impl EffectsStub {
         fn sent_texts(&self) -> Vec<String> {
             lock(&self.texts).clone()
+        }
+
+        fn sent_usage_hints(&self) -> Vec<CommandUsageHintPlan> {
+            lock(&self.usage_hints).clone()
         }
 
         fn sent_song_notices(&self) -> Vec<DirectSongNoticePlan> {
@@ -7679,6 +8020,16 @@ mod tests {
         ) -> DirectDrawFailureFuture<'a> {
             Box::pin(async move {
                 lock(&self.draw_failures).push(plan);
+                Ok(())
+            })
+        }
+
+        fn send_command_usage_hint<'a>(
+            &'a self,
+            plan: CommandUsageHintPlan,
+        ) -> DirectSongNoticeFuture<'a> {
+            Box::pin(async move {
+                lock(&self.usage_hints).push(plan);
                 Ok(())
             })
         }
