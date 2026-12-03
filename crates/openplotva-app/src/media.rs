@@ -189,6 +189,7 @@ impl RoutedMediaPromptOptimizer {
         &self,
         request: &str,
         brief: &str,
+        sound: bool,
     ) -> Result<VideoOptimize, MediaPromptOptimizerError> {
         let request = request.to_owned();
         let brief = brief.to_owned();
@@ -215,7 +216,7 @@ impl RoutedMediaPromptOptimizer {
                             AifarmStructuredJsonGenerator::new(cfg).with_prompt_store(prompt_store);
                         let mut ignore_status = |_status: StatusUpdate| {};
                         optimizer
-                            .optimize_video_prompt(&request, &brief, &mut ignore_status)
+                            .optimize_video_prompt(&request, &brief, sound, &mut ignore_status)
                             .await
                             .map_err(|err| MediaPromptOptimizerError::Provider(err.to_string()))
                     }

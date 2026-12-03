@@ -1665,6 +1665,7 @@ where
         || is_bang_song_shortcut(&first_word_lower)
         || is_song_command_for_bot(message, &first_word_lower, &bot_username)
         || is_video_shortcut(message, &first_word_lower, &bot_username)
+        || is_movie_shortcut(message, &first_word_lower, &bot_username)
         || is_search_command_for_bot(message, &first_word_lower, &bot_username)
     {
         return handle_dialog_message_update_or_else_with_image_and_song_notices(
@@ -1812,6 +1813,7 @@ where
     }
     parsed.is_addressed |= is_bang_draw_shortcut(&first_word_lower)
         || is_video_shortcut(message, &first_word_lower, &bot_username)
+        || is_movie_shortcut(message, &first_word_lower, &bot_username)
         || direct_song_shortcut_topic(
             message,
             parsed.is_addressed,
@@ -1878,6 +1880,15 @@ where
             openplotva_dialog::STEP_MAKE_VIDEO,
             format!(
                 "Requested tool: make_video. Prompt: {}",
+                parsed.rest_text.trim()
+            ),
+            parsed.rest_text.trim().to_owned(),
+        ))
+    } else if is_movie_shortcut(message, &first_word_lower, &bot_username) {
+        Some((
+            openplotva_dialog::STEP_MAKE_MOVIE,
+            format!(
+                "Requested tool: make_movie. Prompt: {}",
                 parsed.rest_text.trim()
             ),
             parsed.rest_text.trim().to_owned(),
@@ -2090,6 +2101,24 @@ fn is_video_shortcut(
         return false;
     };
     command == "video"
+        && (telegram_chat_is_private(&message.chat)
+            || target.is_some_and(|target| target.eq_ignore_ascii_case(bot_username)))
+}
+
+/// `/movie` (with the bot's name in groups), `!movie` or `!кино`: a video with sound (VIP).
+fn is_movie_shortcut(
+    message: &carapax::types::Message,
+    first_word_lower: &str,
+    bot_username: &str,
+) -> bool {
+    let word = first_word_lower.trim();
+    if matches!(word, "!movie" | "!кино") {
+        return true;
+    }
+    let Some((command, target)) = slash_command_parts(word) else {
+        return false;
+    };
+    command == "movie"
         && (telegram_chat_is_private(&message.chat)
             || target.is_some_and(|target| target.eq_ignore_ascii_case(bot_username)))
 }
@@ -6786,6 +6815,16 @@ mod tests {
                 "/video@plotva_bot кот ловит снежинку",
                 "make_video",
                 "кот ловит снежинку",
+            ),
+            (
+                "!кино бабушка зовёт внука есть пирожки",
+                "make_movie",
+                "бабушка зовёт внука есть пирожки",
+            ),
+            (
+                "/movie@plotva_bot dog barks at the mailman",
+                "make_movie",
+                "dog barks at the mailman",
             ),
             ("!draw red fish", "draw_image", "red fish"),
             ("@plotva_bot нарисуй рыбу", "draw_image", "рыбу"),

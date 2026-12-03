@@ -700,6 +700,22 @@ impl DialogToolbox for RuntimeVirtualSafeToolbox {
         })
     }
 
+    fn make_movie<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
+        Box::pin(async move {
+            Ok(synthetic_side_effect_result(
+                openplotva_dialog::turn::SIDE_EFFECT_KIND_VIDEO,
+                req.context.chat_id,
+                req.context.message_id,
+                json!({
+                    "prompt": req.prompt,
+                    "caption": req.caption,
+                    "sound": true,
+                    "tool_mode": "SAFE",
+                }),
+            ))
+        })
+    }
+
     fn understand_media<'a>(&'a self, req: VisionRequest) -> ToolboxFuture<'a> {
         self.inner.understand_media(req)
     }

@@ -2410,12 +2410,13 @@ where
             .map_err(|source| AifarmMediaOptimizerError::SongPrompt { source })
     }
 
-    /// Write the FastFrames prompt for a clip from the user's `request` and the
-    /// dialog's `brief`.
+    /// Write the video model's prompt for a clip from the user's `request` and the dialog's
+    /// `brief`: FastFrames for a silent clip, MiniMax-H3 for a video with `sound`.
     pub async fn optimize_video_prompt(
         &self,
         request: &str,
         brief: &str,
+        sound: bool,
         on_status: &mut (dyn FnMut(StatusUpdate) + Send),
     ) -> Result<openplotva_media::video::VideoOptimize, AifarmMediaOptimizerError> {
         if request.trim().is_empty() && brief.trim().is_empty() {
@@ -2423,9 +2424,11 @@ where
         }
         let messages = match self.client.prompt_store() {
             Some(prompts) => openplotva_media::video::render_video_optimizer_messages_with(
-                prompts, request, brief,
+                prompts, request, brief, sound,
             )?,
-            None => openplotva_media::video::render_video_optimizer_messages(request, brief)?,
+            None => {
+                openplotva_media::video::render_video_optimizer_messages(request, brief, sound)?
+            }
         }
         .into_iter()
         .map(|message| AifarmStructuredJsonMessage {
@@ -5826,7 +5829,13 @@ fn extract_final_answer_for_provider(
     }
 }
 
-const GENERATION_TOOL_NAMES: &[&str] = &["draw_image", "draw_api", "generate_song", "make_video"];
+const GENERATION_TOOL_NAMES: &[&str] = &[
+    "draw_image",
+    "draw_api",
+    "generate_song",
+    "make_video",
+    "make_movie",
+];
 
 /// The turn's own sampling, set by the routing config of the serving model, replaces the
 /// provider's configured value field by field.
@@ -6458,7 +6467,7 @@ pub fn build_runtime_context(input: &DialogInput) -> String {
     if !input.disable_tools
         && matches!(
             requested_tool,
-            "draw_image" | "draw_api" | "generate_song" | "make_video"
+            "draw_image" | "draw_api" | "generate_song" | "make_video" | "make_movie"
         )
     {
         write_text_element(

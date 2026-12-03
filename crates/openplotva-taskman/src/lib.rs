@@ -511,6 +511,10 @@ pub struct VideoGenJobParams {
     pub brief: String,
     /// Short clip title in the user's language.
     pub caption: String,
+    /// A video with sound (MiniMax-H3) instead of a silent clip.
+    pub sound: bool,
+    /// Sampling steps of a video with sound (2 or 4); 0 keeps the farm's default.
+    pub steps: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2844,6 +2848,8 @@ pub fn new_music_gen_job_at(
 }
 
 const VIDEO_JOB_CAPTION_META_KEY: &str = "caption";
+const VIDEO_JOB_SOUND_META_KEY: &str = "sound";
+const VIDEO_JOB_STEPS_META_KEY: &str = "steps";
 
 #[must_use]
 pub fn new_video_gen_job_at(
@@ -2870,9 +2876,7 @@ pub fn new_video_gen_job_at(
                 original_text: clean_unicode_non_printables(&params.request_text),
                 author: clean_user_full_name,
                 prompt: clean_unicode_non_printables(&params.brief),
-                meta: serde_json::json!({
-                    VIDEO_JOB_CAPTION_META_KEY: clean_unicode_non_printables(&params.caption),
-                }),
+                meta: video_job_meta(&params),
                 ..ImageJobData::default()
             }),
             music_data: None,
@@ -2882,6 +2886,20 @@ pub fn new_video_gen_job_at(
             agent_data: None,
         },
     }
+}
+
+/// Silent clips keep their original meta; only a video with sound records the flag.
+fn video_job_meta(params: &VideoGenJobParams) -> serde_json::Value {
+    let mut meta = serde_json::json!({
+        VIDEO_JOB_CAPTION_META_KEY: clean_unicode_non_printables(&params.caption),
+    });
+    if params.sound {
+        meta[VIDEO_JOB_SOUND_META_KEY] = serde_json::Value::Bool(true);
+    }
+    if params.steps > 0 {
+        meta[VIDEO_JOB_STEPS_META_KEY] = serde_json::Value::from(params.steps);
+    }
+    meta
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2938,6 +2956,17 @@ pub fn video_gen_job_params_from_payload(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned(),
+        sound: clip
+            .meta
+            .get(VIDEO_JOB_SOUND_META_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        steps: clip
+            .meta
+            .get(VIDEO_JOB_STEPS_META_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|steps| u8::try_from(steps).ok())
+            .unwrap_or(0),
     })
 }
 
@@ -5067,6 +5096,42 @@ mod tests {
                 .map(|work| work.id),
             Some(aged_vip)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn video_jobs_with_sound_keep_their_steps_and_silent_clips_keep_their_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+        let params = VideoGenJobParams {
+            chat_id: 1,
+            message_id: 2,
+            user_id: 3,
+            brief: "grandma".to_owned(),
+            caption: "Бабушка".to_owned(),
+            sound: true,
+            steps: 4,
+            ..VideoGenJobParams::default()
+        };
+        let movie = new_video_gen_job_at(params.clone(), now);
+        assert_eq!(
+            crate::video_gen_job_params_from_payload(&movie.data)?,
+            params
+        );
+
+        let clip = new_video_gen_job_at(
+            VideoGenJobParams {
+                sound: false,
+                steps: 0,
+                ..params
+            },
+            now,
+        );
+        let meta = &clip.data.image_data.as_ref().expect("clip data").meta;
+        assert_eq!(meta, &serde_json::json!({"caption": "Бабушка"}));
+        let decoded = crate::video_gen_job_params_from_payload(&clip.data)?;
+        assert!(!decoded.sound);
+        assert_eq!(decoded.steps, 0);
         Ok(())
     }
 
