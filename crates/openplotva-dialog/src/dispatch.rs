@@ -9,10 +9,10 @@ use openplotva_core::ChatMessageMeta;
 use crate::{
     DialogToolbox, DrawRequest, HistorySearchRequest, HistorySummaryRequest, PythonRunRequest,
     RatesRequest, STEP_CANCEL_DRAWING, STEP_CHAT_HISTORY_SUMMARY, STEP_CRAWL_URL,
-    STEP_CURRENCY_RATES, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_HISTORY_SEARCH, STEP_MAKE_VIDEO,
-    STEP_QUEUE_STATUS, STEP_RUN_PYTHON, STEP_TRANSLATE_TEXT, STEP_UNDERSTAND_MEDIA,
-    STEP_WEB_SEARCH, STEP_YOUTUBE_SUMMARY, SongRequest, ToolContext, ToolResult, ToolStep,
-    ToolboxError, VideoRequest, VisionRequest,
+    STEP_CURRENCY_RATES, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_HISTORY_SEARCH, STEP_MAKE_MOVIE,
+    STEP_MAKE_VIDEO, STEP_QUEUE_STATUS, STEP_RUN_PYTHON, STEP_TRANSLATE_TEXT,
+    STEP_UNDERSTAND_MEDIA, STEP_WEB_SEARCH, STEP_YOUTUBE_SUMMARY, SongRequest, ToolContext,
+    ToolResult, ToolStep, ToolboxError, VideoRequest, VisionRequest,
 };
 
 /// Longest explicit draw request, in words, that is shown as the caption unchanged.
@@ -32,7 +32,7 @@ pub fn verbatim_draw_caption(meta: &ChatMessageMeta) -> Option<String> {
 /// unchanged, by the same rule as drawings.
 #[must_use]
 pub fn verbatim_video_caption(meta: &ChatMessageMeta) -> Option<String> {
-    if meta.requested_tool != STEP_MAKE_VIDEO {
+    if meta.requested_tool != STEP_MAKE_VIDEO && meta.requested_tool != STEP_MAKE_MOVIE {
         return None;
     }
     verbatim_draw_caption(meta)
@@ -98,13 +98,15 @@ pub async fn dispatch_dialog_tool(
                 })
                 .await
         }
-        STEP_MAKE_VIDEO => {
+        STEP_MAKE_VIDEO | STEP_MAKE_MOVIE => {
+            let movie = step.step == STEP_MAKE_MOVIE;
             let prompt = non_empty_or(&step.prompt, &meta.message_text);
             if prompt.trim().is_empty() {
-                return Ok(ToolResult::failed(
-                    "make_video_prompt_empty",
-                    "make_video prompt is empty",
-                ));
+                return Ok(if movie {
+                    ToolResult::failed("make_movie_prompt_empty", "make_movie prompt is empty")
+                } else {
+                    ToolResult::failed("make_video_prompt_empty", "make_video prompt is empty")
+                });
             }
             if crate::sanitize_tool_text(&step.caption).is_empty()
                 && verbatim_video_caption(&meta.message_meta).is_none()
@@ -114,13 +116,21 @@ pub async fn dispatch_dialog_tool(
                     "Retry with a nonempty caption naming the requested clip in the user's language. Remove the bot address and the request to make a video. Keep generation instructions in prompt.",
                 ));
             }
-            toolbox
-                .make_video(VideoRequest {
-                    context: meta.clone(),
-                    prompt,
-                    caption: step.caption.clone(),
-                })
-                .await
+            let request = VideoRequest {
+                context: meta.clone(),
+                prompt,
+                caption: step.caption.clone(),
+                quality: if movie {
+                    step.quality.trim().to_lowercase()
+                } else {
+                    String::new()
+                },
+            };
+            if movie {
+                toolbox.make_movie(request).await
+            } else {
+                toolbox.make_video(request).await
+            }
         }
         STEP_UNDERSTAND_MEDIA => {
             let Some(file_id) = vision_tool_file_id(&step.file_id, meta) else {
@@ -597,6 +607,63 @@ mod tests {
                 .push((req.prompt, req.caption));
             Box::pin(async { Ok(ToolResult::default()) })
         }
+    }
+
+    #[derive(Default)]
+    struct MovieRecorder(Mutex<Vec<(String, String)>>);
+
+    impl DialogToolbox for MovieRecorder {
+        fn make_movie<'a>(&'a self, req: VideoRequest) -> ToolboxFuture<'a> {
+            self.0
+                .lock()
+                .expect("movies")
+                .push((req.prompt, req.quality));
+            Box::pin(async { Ok(ToolResult::default()) })
+        }
+    }
+
+    #[test]
+    fn make_movie_passes_the_brief_and_the_requested_quality() {
+        let toolbox = MovieRecorder::default();
+        let meta = ToolContext {
+            message_text: "сгенерируй видео: бабушка печёт пирожки".to_owned(),
+            ..ToolContext::default()
+        };
+        for quality in ["", " High "] {
+            poll_ready(dispatch_dialog_tool(
+                &toolbox,
+                &meta,
+                &ToolStep {
+                    step: STEP_MAKE_MOVIE.to_owned(),
+                    prompt: "Grandma bakes pies".to_owned(),
+                    caption: "Бабушка и пирожки".to_owned(),
+                    quality: quality.to_owned(),
+                    ..ToolStep::default()
+                },
+            ))
+            .expect("dispatch");
+        }
+        assert_eq!(
+            toolbox.0.lock().expect("movies").as_slice(),
+            [
+                ("Grandma bakes pies".to_owned(), String::new()),
+                ("Grandma bakes pies".to_owned(), "high".to_owned()),
+            ]
+        );
+        let empty = poll_ready(dispatch_dialog_tool(
+            &toolbox,
+            &ToolContext::default(),
+            &ToolStep {
+                step: STEP_MAKE_MOVIE.to_owned(),
+                caption: "Бабушка".to_owned(),
+                ..ToolStep::default()
+            },
+        ))
+        .expect("dispatch");
+        assert_eq!(
+            empty.error.as_ref().map(|e| e.code.as_str()),
+            Some("make_movie_prompt_empty")
+        );
     }
 
     #[test]

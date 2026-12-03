@@ -80,6 +80,8 @@ pub const AIFARM_DRAW_API_FIBO_EDIT_ENDPOINT_NAME: &str = "fibo_edit";
 pub const AIFARM_DRAW_API_BOOGU_TURBO_ENDPOINT_NAME: &str = "boogu_turbo_generate";
 pub const AIFARM_DRAW_API_BOOGU_EDIT_ENDPOINT_NAME: &str = "boogu_edit_generate";
 pub const AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME: &str = "fastframes_generate";
+/// Five-second videos with sound (MiniMax-H3 with pi-H3) for VIP users.
+pub const AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME: &str = "h3video_generate";
 pub const AIFARM_DRAW_API_DEFAULT_BASE_URL: &str = "http://127.0.0.1:50051";
 pub const AIFARM_DRAW_API_DEFAULT_TIMEOUT: StdDuration = StdDuration::from_secs(5 * 60);
 pub const AIFARM_DRAW_API_DEFAULT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(1);
@@ -775,6 +777,8 @@ pub struct DrawApiVideo {
 struct DrawApiVideoRequest<'a> {
     prompt: &'a str,
     format: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<u8>,
 }
 
 /// AIFarm draw-api image generator.
@@ -931,9 +935,12 @@ where
     }
 
     /// Generate one MP4 clip from an English video prompt.
+    /// Render one clip on a draw-api video `endpoint`: FastFrames (silent) or MiniMax-H3 (sound).
     pub async fn generate_video_with_job_id(
         &self,
+        endpoint: &str,
         prompt: &str,
+        steps: Option<u8>,
         job_id: &str,
     ) -> Result<DrawApiVideo, ImageGenerationError> {
         let prompt = prompt.trim();
@@ -945,10 +952,16 @@ where
         let payload = serde_json::to_vec(&DrawApiVideoRequest {
             prompt,
             format: "mp4",
+            steps,
         })
         .map_err(|err| ImageGenerationError::Provider(err.to_string()))?;
         let job_id = self
-            .submit_draw_api_job(job_id, payload, self.cfg.submit_deadline(Instant::now()))
+            .submit_draw_api_job_to(
+                endpoint,
+                job_id,
+                payload,
+                self.cfg.submit_deadline(Instant::now()),
+            )
             .await?;
         let inference_deadline = Instant::now() + self.cfg.timeout;
         self.wait_draw_api_job(&job_id, inference_deadline)
@@ -965,6 +978,17 @@ where
         payload: Vec<u8>,
         deadline: Instant,
     ) -> Result<String, ImageGenerationError> {
+        self.submit_draw_api_job_to(&self.cfg.endpoint_name, job_id, payload, deadline)
+            .await
+    }
+
+    async fn submit_draw_api_job_to(
+        &self,
+        endpoint: &str,
+        job_id: &str,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<String, ImageGenerationError> {
         let job_id = if job_id.trim().is_empty() {
             generated_draw_job_id()
         } else {
@@ -973,7 +997,7 @@ where
         let request = DiscoveryJobRequest {
             invocation: DiscoveryInvocation {
                 service_name: self.cfg.service_name.clone(),
-                endpoint_name: self.cfg.endpoint_name.clone(),
+                endpoint_name: endpoint.to_owned(),
                 headers: [("X-Request-Id".to_owned(), job_id.clone())].into(),
                 query: BTreeMap::new(),
                 body: general_purpose::STANDARD.encode(payload),
@@ -8797,7 +8821,12 @@ mod tests {
         );
 
         let video = generator
-            .generate_video_with_job_id(" A grey cat catches a snowflake. ", "video-77")
+            .generate_video_with_job_id(
+                AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME,
+                " A grey cat catches a snowflake. ",
+                None,
+                "video-77",
+            )
             .await
             .expect("video result");
 
@@ -8855,7 +8884,12 @@ mod tests {
 
         assert_eq!(
             generator
-                .generate_video_with_job_id("rain", "video-78")
+                .generate_video_with_job_id(
+                    AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME,
+                    "rain",
+                    Some(4),
+                    "video-78"
+                )
                 .await,
             Err(ImageGenerationError::Provider(
                 "job completed but produced no video".to_owned()
@@ -8936,9 +8970,10 @@ mod tests {
         let probe = transport.clone();
         let generator = fastframes_generator(transport);
 
-        let video = crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 77)
-            .await
-            .expect("the second submission renders the clip");
+        let video =
+            crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 77, false, 0)
+                .await
+                .expect("the second submission renders the clip");
 
         assert_eq!(video.bytes, clip.to_vec());
         assert_eq!(
@@ -8962,12 +8997,19 @@ mod tests {
         let probe = transport.clone();
         let generator = fastframes_generator(transport);
 
-        let error = crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 78)
-            .await
-            .expect_err("a bad request fails the clip");
+        let error =
+            crate::video_jobs::VideoGenerator::generate_video(&generator, "rain", 78, true, 4)
+                .await
+                .expect_err("a bad request fails the clip");
 
         assert!(error.contains("draw-api status 400"), "{error}");
         assert_eq!(submitted_idempotency_keys(&probe), ["video-78"]);
+        let job: DiscoveryJobRequest =
+            serde_json::from_slice(&probe.requests()[0].body).expect("job request");
+        assert_eq!(
+            job.invocation.endpoint_name, AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME,
+            "a video with sound renders on the MiniMax-H3 endpoint"
+        );
     }
 
     async fn submitted_draw_request(endpoint_name: &str, request: ImageGenerationRequest) -> Value {

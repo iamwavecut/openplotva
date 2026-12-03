@@ -1614,6 +1614,7 @@ fn effect_tool(name: &str) -> bool {
         "draw_image"
             | "generate_song"
             | "make_video"
+            | "make_movie"
             | "draw_api"
             | "send_message"
             | "react_to_message"

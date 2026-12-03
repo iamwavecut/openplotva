@@ -300,6 +300,9 @@ pub struct VideoRequest {
     /// Short clip title in the user's language.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caption: String,
+    /// `make_movie` render quality: "high" (more detail, about twice the time) or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quality: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -411,6 +414,11 @@ pub trait DialogToolbox: Send + Sync {
         unsupported_tool_future(STEP_MAKE_VIDEO)
     }
 
+    /// Make a video with sound (VIP).
+    fn make_movie<'a>(&'a self, _req: VideoRequest) -> ToolboxFuture<'a> {
+        unsupported_tool_future(STEP_MAKE_MOVIE)
+    }
+
     /// Understand a supported visual, video, voice, or audio attachment.
     fn understand_media<'a>(&'a self, _req: VisionRequest) -> ToolboxFuture<'a> {
         unsupported_tool_future(STEP_UNDERSTAND_MEDIA)
@@ -469,6 +477,7 @@ fn unsupported_tool_future<'a>(tool: &'static str) -> ToolboxFuture<'a> {
 pub const STEP_DRAW_IMAGE: &str = "draw_image";
 pub const STEP_GENERATE_SONG: &str = "generate_song";
 pub const STEP_MAKE_VIDEO: &str = "make_video";
+pub const STEP_MAKE_MOVIE: &str = "make_movie";
 pub const STEP_UNDERSTAND_MEDIA: &str = "understand_media";
 const LEGACY_STEP_VISION_IMAGE: &str = "vision_image";
 pub const STEP_CURRENCY_RATES: &str = "currency_rates";
@@ -498,6 +507,7 @@ const ALL_STEPS: &[&str] = &[
     STEP_DRAW_IMAGE,
     STEP_GENERATE_SONG,
     STEP_MAKE_VIDEO,
+    STEP_MAKE_MOVIE,
     STEP_UNDERSTAND_MEDIA,
     LEGACY_STEP_VISION_IMAGE,
     STEP_CURRENCY_RATES,
@@ -534,6 +544,7 @@ const INLINE_TOOL_ARG_KEYS: &[&str] = &[
     "prompt",
     "caption",
     "topic",
+    "quality",
     "file_id",
     "file_ids",
     "query",
@@ -690,6 +701,17 @@ const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
                   names and details. Remove the bot address, the request to make a video and \
                   politeness. Start with a capital letter. Never include technical instructions \
                   or details added for generation.",
+    },
+];
+
+const MAKE_MOVIE_ARGS: &[ToolArgSpec] = &[
+    MAKE_VIDEO_ARGS[0],
+    MAKE_VIDEO_ARGS[1],
+    ToolArgSpec {
+        name: "quality",
+        required: false,
+        description: "\"high\" only when the user explicitly asks for a more detailed or higher-quality \
+                  video; it takes about twice as long. Omit it otherwise.",
     },
 ];
 
@@ -927,16 +949,32 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         name: STEP_MAKE_VIDEO,
-        summary: "Generate a short silent video clip from a text description.",
-        when_to_use: "Use when the latest user message asks for a video, clip, animation, GIF or \
-                      moving picture (видео, ролик, клип, гифка, анимация, оживи). It makes one \
-                      continuous five-second shot without sound from text only; it cannot animate \
-                      an attached picture.",
+        summary: "Generate a short silent video clip (a GIF-like animation) from a text description.",
+        when_to_use: "Use when the latest user message asks for a GIF, animation, silent clip or \
+                      moving picture (гифка, анимация, оживи), or for a video or clip when the user \
+                      is not VIP or explicitly wants no sound. It makes one continuous five-second \
+                      shot without sound from text only; it cannot animate an attached picture.",
         result: "Schedules video generation and ENDS your turn; the clip arrives asynchronously. \
                  Call it without accompanying text or a promise to make the clip: text alongside \
                  a tool call is not published.",
         continuation: ToolContinuation::MayTerminateOnSuccess,
         args: MAKE_VIDEO_ARGS,
+    },
+    ToolSpec {
+        name: STEP_MAKE_MOVIE,
+        summary: "Generate a five-second video with sound (speech, effects, music) from a text \
+                  description. VIP only.",
+        when_to_use: "Use when a VIP user's latest message asks for a video, clip or short film \
+                      (видео, ролик, клип, фильм, сгенерируй видео), and always when the clip needs \
+                      sound: speech, dialogue, singing, music or sound effects. Pass any line the \
+                      user wants spoken verbatim in prompt. For a user without VIP it is refused; \
+                      offer make_video (a silent clip) instead. It renders from text only; it cannot \
+                      animate an attached picture.",
+        result: "Schedules video generation and ENDS your turn; the video arrives asynchronously. \
+                 Call it without accompanying text or a promise to make the video: text alongside \
+                 a tool call is not published.",
+        continuation: ToolContinuation::MayTerminateOnSuccess,
+        args: MAKE_MOVIE_ARGS,
     },
     ToolSpec {
         name: STEP_UNDERSTAND_MEDIA,
@@ -2667,6 +2705,9 @@ pub struct ToolStep {
     /// Song topic.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub topic: String,
+    /// Render quality of a video with sound: "high" or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quality: String,
     /// Vision attachment handle.
     #[serde(default, rename = "file_id", skip_serializing_if = "String::is_empty")]
     pub file_id: String,
@@ -4254,7 +4295,7 @@ fn primary_tool_arg_key(step: &str) -> Option<&'static str> {
     match step {
         STEP_DRAW_IMAGE => Some("prompt"),
         STEP_GENERATE_SONG => Some("topic"),
-        STEP_MAKE_VIDEO => Some("prompt"),
+        STEP_MAKE_VIDEO | STEP_MAKE_MOVIE => Some("prompt"),
         STEP_UNDERSTAND_MEDIA | LEGACY_STEP_VISION_IMAGE => Some("file_id"),
         STEP_WEB_SEARCH | STEP_HISTORY_SEARCH | STEP_MEMORY_SEARCH => Some("query"),
         STEP_CRAWL_URL => Some("url"),
@@ -5144,6 +5185,9 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
     if let Some(value) = lookup("topic") {
         step.topic = value;
     }
+    if let Some(value) = lookup("quality") {
+        step.quality = value;
+    }
     if let Some(value) = lookup("file_id") {
         step.file_id = value;
     }
@@ -5399,6 +5443,7 @@ fn normalize_and_validate_step(mut step: ToolStep) -> Result<ToolStep, ToolParse
     step.prompt = sanitize_tool_text(&step.prompt);
     step.caption = sanitize_tool_text(&step.caption);
     step.topic = sanitize_tool_text(&step.topic);
+    step.quality = sanitize_tool_text(&step.quality);
     step.file_id = sanitize_tool_text(&step.file_id);
     step.file_ids = step
         .file_ids
@@ -5445,7 +5490,10 @@ fn normalize_and_validate_step(mut step: ToolStep) -> Result<ToolStep, ToolParse
     if step.step == STEP_GENERATE_SONG && step.topic.is_empty() && !step.prompt.is_empty() {
         step.topic = std::mem::take(&mut step.prompt);
     }
-    if step.step == STEP_MAKE_VIDEO && step.prompt.is_empty() && !step.topic.is_empty() {
+    if (step.step == STEP_MAKE_VIDEO || step.step == STEP_MAKE_MOVIE)
+        && step.prompt.is_empty()
+        && !step.topic.is_empty()
+    {
         step.prompt = std::mem::take(&mut step.topic);
     }
     if step_contains_protocol_sentinel_argument(&step) {
@@ -5468,6 +5516,7 @@ fn step_contains_protocol_sentinel_argument(step: &ToolStep) -> bool {
     [
         step.prompt.as_str(),
         step.topic.as_str(),
+        step.quality.as_str(),
         step.file_id.as_str(),
         step.query.as_str(),
         step.url.as_str(),
@@ -6330,6 +6379,7 @@ mod tests {
                 STEP_DRAW_IMAGE,
                 STEP_GENERATE_SONG,
                 STEP_MAKE_VIDEO,
+                STEP_MAKE_MOVIE,
                 STEP_UNDERSTAND_MEDIA,
                 STEP_CURRENCY_RATES,
                 STEP_WEB_SEARCH,

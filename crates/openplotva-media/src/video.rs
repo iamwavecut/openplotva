@@ -1,4 +1,4 @@
-//! Prompt optimizer for FastFrames text-to-video clips.
+//! Prompt optimizers for text-to-video: FastFrames silent clips and MiniMax-H3 videos with sound.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -7,6 +7,8 @@ use thiserror::Error;
 use crate::NsfwResult;
 
 pub const VIDEO_OPTIMIZER_PROMPT_NAME: &str = "video/optimizer";
+/// MiniMax-H3 prompt (speech, soundscape, music) for videos with sound.
+pub const MOVIE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_optimizer";
 pub const VIDEO_OPTIMIZER_TOOL_NAME: &str = "optimize_video_prompt";
 
 /// One optimized clip prompt with the safety verdict for the request.
@@ -33,12 +35,22 @@ struct VideoOptimizePayload {
     prompt: String,
 }
 
+/// `sound` picks the MiniMax-H3 prompt instead of the FastFrames one; both share the schema.
+const fn optimizer_prompt_name(sound: bool) -> &'static str {
+    if sound {
+        MOVIE_OPTIMIZER_PROMPT_NAME
+    } else {
+        VIDEO_OPTIMIZER_PROMPT_NAME
+    }
+}
+
 pub fn render_video_optimizer_messages(
     request: &str,
     brief: &str,
+    sound: bool,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     openplotva_prompts::render_messages(
-        VIDEO_OPTIMIZER_PROMPT_NAME,
+        optimizer_prompt_name(sound),
         &video_optimizer_template_data(request, brief),
     )
 }
@@ -47,9 +59,10 @@ pub fn render_video_optimizer_messages_with(
     prompts: &openplotva_prompts::PromptStore,
     request: &str,
     brief: &str,
+    sound: bool,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     prompts.render_messages(
-        VIDEO_OPTIMIZER_PROMPT_NAME,
+        optimizer_prompt_name(sound),
         &video_optimizer_template_data(request, brief),
     )
 }
@@ -106,6 +119,7 @@ mod tests {
         let messages = render_video_optimizer_messages(
             "@plotva_bot сделай видео: корги на сёрфе",
             "A corgi surfing a wave at sunset",
+            false,
         )
         .expect("render");
 
@@ -121,10 +135,33 @@ mod tests {
     }
 
     #[test]
+    fn a_video_with_sound_renders_the_minimax_h3_prompt() {
+        let messages = render_video_optimizer_messages(
+            "бабушка зовёт внука есть пирожки",
+            "Grandma calls her grandson to eat pies",
+            true,
+        )
+        .expect("render");
+
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].content.contains("MiniMax-H3"));
+        assert!(
+            messages[0]
+                .content
+                .contains("integrated_multimodal_description")
+        );
+        assert!(messages[0].content.contains("non_diegetic_music"));
+        assert_eq!(
+            messages[1].content,
+            "Request: бабушка зовёт внука есть пирожки\nBrief from the conversation: Grandma calls her grandson to eat pies"
+        );
+    }
+
+    #[test]
     fn a_brief_equal_to_the_request_or_alone_is_shown_once() {
         for (request, brief) in [("кот и снег", "кот и снег"), ("", "кот и снег")]
         {
-            let messages = render_video_optimizer_messages(request, brief).expect("render");
+            let messages = render_video_optimizer_messages(request, brief, false).expect("render");
             assert_eq!(messages[1].content, "Request: кот и снег");
         }
     }

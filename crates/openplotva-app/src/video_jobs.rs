@@ -1,7 +1,9 @@
 //! Video jobs share the image queues: the image generation worker hands every dequeued
-//! `VideoGen` ticket to a [`VideoJobRunner`]. The optimizer writes a FastFrames prompt,
-//! draw-api renders the clip, and the bot replies with it as a Telegram animation captioned
-//! like a drawing.
+//! `VideoGen` ticket to a [`VideoJobRunner`]. A silent clip: the optimizer writes a FastFrames
+//! prompt, draw-api renders it, and the bot replies with a Telegram animation. A video with
+//! sound (VIP): the optimizer writes a MiniMax-H3 prompt with speech, soundscape and music,
+//! draw-api renders it with pi-H3, and the bot replies with a Telegram video. Both are
+//! captioned like a drawing.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -15,6 +17,7 @@ use openplotva_taskman::{
 use openplotva_telegram::{
     ChatRef, ReplyParametersPlan, TELEGRAM_PARSE_MODE_HTML, TelegramClient, TelegramOutboundMethod,
     UploadMessageRequest, build_animation_message_method, build_text_message_methods,
+    build_video_message_method,
 };
 use time::OffsetDateTime;
 
@@ -30,10 +33,12 @@ const VIDEO_FILE_NAME: &str = "video.mp4";
 pub type VideoJobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait VideoPromptOptimizer: Send + Sync {
+    /// `sound` selects the MiniMax-H3 prompt (speech, soundscape, music) over FastFrames'.
     fn optimize_video_prompt<'a>(
         &'a self,
         request: &'a str,
         brief: &'a str,
+        sound: bool,
     ) -> VideoJobFuture<'a, Result<VideoOptimize, String>>;
 }
 
@@ -42,21 +47,28 @@ impl VideoPromptOptimizer for crate::media::RoutedMediaPromptOptimizer {
         &'a self,
         request: &'a str,
         brief: &'a str,
+        sound: bool,
     ) -> VideoJobFuture<'a, Result<VideoOptimize, String>> {
         Box::pin(async move {
-            crate::media::RoutedMediaPromptOptimizer::optimize_video_prompt(self, request, brief)
-                .await
-                .map_err(|error| format!("video prompt optimizer: {error}"))
+            crate::media::RoutedMediaPromptOptimizer::optimize_video_prompt(
+                self, request, brief, sound,
+            )
+            .await
+            .map_err(|error| format!("video prompt optimizer: {error}"))
         })
     }
 }
 
 pub trait VideoGenerator: Send + Sync {
-    /// Render one clip; `job_id` makes the farm submission idempotent.
+    /// Render one clip; `job_id` makes the farm submission idempotent. `sound` renders a
+    /// video with sound (MiniMax-H3, `steps` 2 or 4, 0 for the farm default) instead of a
+    /// silent clip (FastFrames).
     fn generate_video<'a>(
         &'a self,
         prompt: &'a str,
         job_id: i64,
+        sound: bool,
+        steps: u8,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>>;
 }
 
@@ -68,10 +80,18 @@ where
         &'a self,
         prompt: &'a str,
         job_id: i64,
+        sound: bool,
+        steps: u8,
     ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
         Box::pin(async move {
+            let steps = (sound && steps > 0).then_some(steps);
+            let endpoint = if sound {
+                crate::image_jobs::AIFARM_DRAW_API_H3VIDEO_ENDPOINT_NAME
+            } else {
+                crate::image_jobs::AIFARM_DRAW_API_FASTFRAMES_ENDPOINT_NAME
+            };
             let first = self
-                .generate_video_with_job_id(prompt, &format!("video-{job_id}"))
+                .generate_video_with_job_id(endpoint, prompt, steps, &format!("video-{job_id}"))
                 .await;
             let error = match first {
                 Err(error) if video_render_retryable(&error) => error,
@@ -82,9 +102,14 @@ where
                 error = %error.message(),
                 "clip render failed on the farm; submitting it once more"
             );
-            self.generate_video_with_job_id(prompt, &format!("video-{job_id}-retry"))
-                .await
-                .map_err(|error| error.message())
+            self.generate_video_with_job_id(
+                endpoint,
+                prompt,
+                steps,
+                &format!("video-{job_id}-retry"),
+            )
+            .await
+            .map_err(|error| error.message())
         })
     }
 }
@@ -113,6 +138,8 @@ pub struct VideoDelivery {
     pub caption: String,
     pub video: DrawApiVideo,
     pub spoiler: bool,
+    /// A video with sound goes out as a Telegram video; a silent clip as an animation (GIF).
+    pub sound: bool,
 }
 
 pub trait VideoJobEffects: Send + Sync {
@@ -133,14 +160,14 @@ pub trait VideoJobEffects: Send + Sync {
         thread_id: Option<i32>,
     ) -> VideoJobFuture<'a, Option<i32>>;
 
-    /// Returns the sent animation's message id.
+    /// Returns the sent animation's or video's message id.
     fn send_video<'a>(
         &'a self,
         delivery: VideoDelivery,
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>>;
 }
 
-/// Telegram effects: permission policy, reaction lifecycle and `sendAnimation`.
+/// Telegram effects: permission policy, reaction lifecycle, `sendAnimation` and `sendVideo`.
 pub struct TelegramVideoJobEffects<Store> {
     permissions: Arc<ChatPermissionPolicy<Store>>,
     telegram: TelegramClient,
@@ -233,19 +260,25 @@ where
         delivery: VideoDelivery,
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>> {
         Box::pin(async move {
-            let method = animation_method(&delivery)?;
-            crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
-                .await
-                .map_err(|error| format!("send video: {error}"))?
+            let sent = if delivery.sound {
+                let method = video_method(&delivery)?;
+                crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
+                    .await
+            } else {
+                let method = animation_method(&delivery)?;
+                crate::image_jobs::within_media_job_telegram_timeout(self.telegram.execute(method))
+                    .await
+            };
+            sent.map_err(|error| format!("send video: {error}"))?
                 .map(|message| i32::try_from(message.id).ok())
                 .map_err(|error| format!("send video: {error}"))
         })
     }
 }
 
-fn animation_method(delivery: &VideoDelivery) -> Result<carapax::types::SendAnimation, String> {
+fn upload_request(delivery: &VideoDelivery) -> UploadMessageRequest {
     let thread_id = i64::from(delivery.thread_id.unwrap_or_default());
-    let request = UploadMessageRequest {
+    UploadMessageRequest {
         chat: ChatRef {
             direct_messages_topic_id: None,
             id: delivery.chat_id,
@@ -262,16 +295,38 @@ fn animation_method(delivery: &VideoDelivery) -> Result<carapax::types::SendAnim
             chat_id: delivery.chat_id,
             allow_sending_without_reply: true,
         }),
-    };
-    let mut method = build_animation_message_method(&request)
+    }
+}
+
+/// Whole seconds of the clip, rounded.
+fn clip_duration(video: &DrawApiVideo) -> Option<i64> {
+    (video.frames > 0 && video.fps > 0).then(|| (video.frames + video.fps / 2) / video.fps)
+}
+
+fn video_method(delivery: &VideoDelivery) -> Result<carapax::types::SendVideo, String> {
+    let mut method = build_video_message_method(&upload_request(delivery))
+        .map_err(|error| format!("build sendVideo: {error}"))?
+        .with_has_spoiler(delivery.spoiler);
+    let video = &delivery.video;
+    if video.width > 0 && video.height > 0 {
+        method = method.with_width(video.width).with_height(video.height);
+    }
+    if let Some(duration) = clip_duration(video) {
+        method = method.with_duration(duration);
+    }
+    Ok(method)
+}
+
+fn animation_method(delivery: &VideoDelivery) -> Result<carapax::types::SendAnimation, String> {
+    let mut method = build_animation_message_method(&upload_request(delivery))
         .map_err(|error| format!("build sendAnimation: {error}"))?
         .with_has_spoiler(delivery.spoiler);
     let video = &delivery.video;
     if video.width > 0 && video.height > 0 {
         method = method.with_width(video.width).with_height(video.height);
     }
-    if video.frames > 0 && video.fps > 0 {
-        method = method.with_duration((video.frames + video.fps / 2) / video.fps);
+    if let Some(duration) = clip_duration(video) {
+        method = method.with_duration(duration);
     }
     Ok(method)
 }
@@ -320,7 +375,7 @@ where
         .signal_progress(params.chat_id, params.message_id)
         .await;
     let optimized = optimizer
-        .optimize_video_prompt(&params.request_text, &params.brief)
+        .optimize_video_prompt(&params.request_text, &params.brief, params.sound)
         .await?;
     if optimized.nsfw_result == NsfwResult::Forbidden {
         let message_id = effects
@@ -331,7 +386,9 @@ where
             .await;
         return Ok(VideoJobOutcome::Blocked { message_id });
     }
-    let video = generator.generate_video(&optimized.prompt, job_id).await?;
+    let video = generator
+        .generate_video(&optimized.prompt, job_id, params.sound, params.steps)
+        .await?;
     let adult = optimized.nsfw_result == NsfwResult::Adult;
     let message_id = effects
         .send_video(VideoDelivery {
@@ -346,6 +403,7 @@ where
             ),
             video,
             spoiler: adult,
+            sound: params.sound,
         })
         .await?;
     effects
@@ -389,7 +447,7 @@ pub trait VideoJobRunner: Send + Sync {
     ) -> VideoJobFuture<'a, VideoQueuePoll>;
 }
 
-/// The FastFrames clip pipeline.
+/// The clip pipeline: FastFrames clips and MiniMax-H3 videos with sound.
 pub struct VideoPipeline<Optimizer, Generator, Effects> {
     pub optimizer: Optimizer,
     pub generator: Generator,
@@ -498,6 +556,7 @@ mod tests {
             &'a self,
             _request: &'a str,
             _brief: &'a str,
+            _sound: bool,
         ) -> VideoJobFuture<'a, Result<VideoOptimize, String>> {
             let result = self.0.clone();
             Box::pin(async move { result })
@@ -507,6 +566,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingGenerator {
         prompts: Mutex<Vec<(String, i64)>>,
+        sound: Mutex<Vec<bool>>,
         fail: bool,
     }
 
@@ -515,11 +575,14 @@ mod tests {
             &'a self,
             prompt: &'a str,
             job_id: i64,
+            sound: bool,
+            _steps: u8,
         ) -> VideoJobFuture<'a, Result<DrawApiVideo, String>> {
             self.prompts
                 .lock()
                 .expect("prompts")
                 .push((prompt.to_owned(), job_id));
+            self.sound.lock().expect("sound").push(sound);
             let fail = self.fail;
             Box::pin(async move {
                 if fail {
@@ -620,6 +683,8 @@ mod tests {
             request_text: "сделай видео: кот ловит снежинку".to_owned(),
             brief: "кот ловит снежинку".to_owned(),
             caption: "Кот и снежинка".to_owned(),
+            sound: false,
+            steps: 0,
         }
     }
 
@@ -846,6 +911,7 @@ mod tests {
             caption: "Кот и снежинка".to_owned(),
             video: clip(),
             spoiler: true,
+            sound: false,
         })
         .expect("method");
         let debug = format!("{method:?}");
@@ -859,6 +925,57 @@ mod tests {
         ] {
             assert!(debug.contains(expected), "missing {expected} in {debug}");
         }
+    }
+
+    #[test]
+    fn a_video_with_sound_goes_out_as_a_streamable_video() {
+        let method = video_method(&VideoDelivery {
+            chat_id: -100,
+            thread_id: None,
+            reply_to_message_id: 42,
+            caption: "Бабушка и пирожки".to_owned(),
+            video: DrawApiVideo {
+                frames: 124,
+                fps: 24,
+                ..clip()
+            },
+            spoiler: false,
+            sound: true,
+        })
+        .expect("method");
+        let debug = format!("{method:?}");
+        for expected in [
+            "supports_streaming: Some(true)",
+            "width: Some(832)",
+            "height: Some(480)",
+            "duration: Some(5)",
+            "parse_mode: Some(Html)",
+        ] {
+            assert!(debug.contains(expected), "missing {expected} in {debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_video_with_sound_renders_on_the_sound_model_and_is_sent_as_a_video() {
+        let generator = RecordingGenerator::default();
+        let effects = RecordingEffects::default();
+        let outcome = execute_video_gen_job(
+            &optimized(NsfwResult::Safe),
+            &generator,
+            &effects,
+            &VideoGenJobParams {
+                sound: true,
+                ..params()
+            },
+            9,
+            true,
+        )
+        .await;
+        assert!(matches!(outcome, Ok(VideoJobOutcome::Delivered { .. })));
+        assert_eq!(generator.sound.lock().expect("sound").as_slice(), [true]);
+        let sent = effects.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].sound);
     }
 
     #[test]
