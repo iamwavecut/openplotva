@@ -2441,7 +2441,7 @@ where
                 AifarmStructuredJsonRequest {
                     name: openplotva_media::video::VIDEO_OPTIMIZER_TOOL_NAME.to_owned(),
                     messages,
-                    schema: openplotva_media::video::video_optimizer_schema(target.sound),
+                    schema: openplotva_media::video::video_optimizer_schema(&target),
                     max_tokens: aifarm_optimizer_max_tokens(1),
                     temperature: 0.3,
                     ..AifarmStructuredJsonRequest::default()

@@ -729,8 +729,9 @@ const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
     ToolArgSpec {
         name: "file_ids",
         required: false,
-        description: "Pictures to animate, for a video with sound: one picture is the first frame, \
-                  two are the first and the last frame, in that order. Copy their file_id handle \
+        description: "Pictures for a video with sound, at most three, in order: the people, \
+                  animals, objects or places to show in a new scene, or, when the user asks to \
+                  animate a picture, its first frame and the last one. Copy their file_id handle \
                   or file_unique_id from the dialog attachments. Omit for a video from text, or \
                   when the pictures are attached to or quoted by the current message: they are \
                   used automatically.",
@@ -991,9 +992,10 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
                       animation or moving picture (видео, ролик, клип, фильм, анимация, \
                       сгенерируй видео) and does not ask for a GIF. Call it for every user: the \
                       bot checks VIP itself and makes a silent clip for users without VIP. Pass \
-                      any line the user wants spoken verbatim in prompt. A VIP video can start \
-                      from a picture (оживи картинку) and end on a second one; describe in prompt \
-                      what should happen to them.",
+                      any line the user wants spoken verbatim in prompt. A VIP video can show \
+                      the people, animals, objects or places from up to three pictures in a new \
+                      scene, or animate a picture (оживи картинку) from its first frame to a \
+                      second picture; describe in prompt what should happen.",
         result: "Schedules video generation and ENDS your turn; the video arrives asynchronously. \
                  Call it without accompanying text or a promise to make the video: text alongside \
                  a tool call is not published.",
