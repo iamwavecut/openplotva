@@ -4447,10 +4447,15 @@ async fn start_runtime_workers(
                     telegram.clone(),
                 )
                 .with_reaction_ux(Arc::clone(&generation_reactions))
-                .with_frames(video_jobs::TelegramVideoFrames::new(
-                    telegram.clone(),
-                    Arc::clone(&dialog_tool_media),
-                )),
+                .with_frames(
+                    video_jobs::TelegramVideoFrames::new(
+                        telegram.clone(),
+                        Arc::clone(&dialog_tool_media),
+                    )
+                    .with_files(PostgresTelegramFileStore::new(
+                        service_clients.postgres.clone(),
+                    )),
+                ),
             }) as Arc<dyn video_jobs::VideoJobRunner>
         });
     let vip_image_queue = Arc::clone(&task_queue_for_updates);
