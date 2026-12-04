@@ -9,6 +9,8 @@ use crate::NsfwResult;
 pub const VIDEO_OPTIMIZER_PROMPT_NAME: &str = "video/optimizer";
 /// MiniMax-H3 prompt (speech, soundscape, music) for videos with sound.
 pub const MOVIE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_optimizer";
+/// MiniMax-H3 reference prompt for a video with sound that shows pictured subjects in a new scene.
+pub const MOVIE_REFERENCE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_reference_optimizer";
 pub const VIDEO_OPTIMIZER_TOOL_NAME: &str = "optimize_video_prompt";
 
 /// Frame of a video with sound. FastFrames renders landscape only.
@@ -39,6 +41,16 @@ impl VideoOrientation {
     }
 }
 
+/// How a video with sound uses its pictures.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VideoPictureRole {
+    /// The first frame and, with a second picture, the last one.
+    #[default]
+    Frames,
+    /// People, animals, objects or places shown in a new scene.
+    References,
+}
+
 /// The clip the optimizer writes a prompt for.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VideoPromptTarget {
@@ -46,8 +58,17 @@ pub struct VideoPromptTarget {
     pub sound: bool,
     /// The frame the dialog asked for; `None` lets the optimizer of a video with sound infer it.
     pub orientation: Option<VideoOrientation>,
-    /// What the pictures of a video with sound show: the first frame, then the last one.
+    /// What the pictures of a video with sound show, in order.
     pub pictures: Vec<String>,
+    pub picture_role: VideoPictureRole,
+}
+
+impl VideoPromptTarget {
+    /// A video with sound whose pictures are references rather than frames.
+    #[must_use]
+    pub fn uses_references(&self) -> bool {
+        self.sound && !self.pictures.is_empty() && self.picture_role == VideoPictureRole::References
+    }
 }
 
 /// One optimized clip prompt with the safety verdict for the request.
@@ -78,9 +99,12 @@ struct VideoOptimizePayload {
     orientation: Option<String>,
 }
 
-/// `sound` picks the MiniMax-H3 prompt instead of the FastFrames one; both share the schema.
-const fn optimizer_prompt_name(sound: bool) -> &'static str {
-    if sound {
+/// FastFrames for a silent clip; MiniMax-H3 for a video with sound, in its reference format when
+/// the pictures are references.
+fn optimizer_prompt_name(target: &VideoPromptTarget) -> &'static str {
+    if target.uses_references() {
+        MOVIE_REFERENCE_OPTIMIZER_PROMPT_NAME
+    } else if target.sound {
         MOVIE_OPTIMIZER_PROMPT_NAME
     } else {
         VIDEO_OPTIMIZER_PROMPT_NAME
@@ -93,7 +117,7 @@ pub fn render_video_optimizer_messages(
     target: &VideoPromptTarget,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     openplotva_prompts::render_messages(
-        optimizer_prompt_name(target.sound),
+        optimizer_prompt_name(target),
         &video_optimizer_template_data(request, brief, target),
     )
 }
@@ -105,7 +129,7 @@ pub fn render_video_optimizer_messages_with(
     target: &VideoPromptTarget,
 ) -> Result<Vec<openplotva_prompts::PromptMessage>, openplotva_prompts::PromptError> {
     prompts.render_messages(
-        optimizer_prompt_name(target.sound),
+        optimizer_prompt_name(target),
         &video_optimizer_template_data(request, brief, target),
     )
 }
@@ -126,10 +150,12 @@ fn video_optimizer_template_data(request: &str, brief: &str, target: &VideoPromp
         .orientation
         .filter(|_| target.sound)
         .map_or("", VideoOrientation::as_str);
-    let pictures = if target.sound {
-        picture_lines(&target.pictures)
-    } else {
+    let pictures = if !target.sound {
         Vec::new()
+    } else if target.uses_references() {
+        reference_lines(&target.pictures)
+    } else {
+        picture_lines(&target.pictures)
     };
     json!({ "request": request, "brief": brief, "frame": frame, "pictures": pictures })
 }
@@ -151,20 +177,38 @@ fn picture_lines(pictures: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// "Picture 1: …", "Picture 2: …" and "Picture 3: …" for the references of a video with sound.
+fn reference_lines(pictures: &[String]) -> Vec<String> {
+    pictures
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(index, description)| {
+            format!(
+                "Picture {}: {}",
+                index + 1,
+                description.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
+        .collect()
+}
+
 /// A video with sound also returns its frame, before the prompt written for it.
 #[must_use]
-pub fn video_optimizer_schema(sound: bool) -> Value {
-    if sound {
+pub fn video_optimizer_schema(target: &VideoPromptTarget) -> Value {
+    if target.sound {
+        let prompt = if target.uses_references() {
+            "the six MiniMax-H3 reference sections, 280-450 words in total"
+        } else {
+            "the three MiniMax-H3 fields, 120-220 words in total"
+        };
         return json!({
             "type": "object",
             "properties": {
                 "input": { "type": "string", "description": "the request, copied" },
                 "orientation": { "type": "string", "enum": ["landscape", "portrait"] },
                 "nsfw_result": { "type": "string", "enum": ["safe", "adult", "forbidden"] },
-                "prompt": {
-                    "type": "string",
-                    "description": "the three MiniMax-H3 fields, 120-220 words in total"
-                }
+                "prompt": { "type": "string", "description": prompt }
             },
             "required": ["input", "orientation", "nsfw_result", "prompt"],
             "additionalProperties": false
@@ -313,12 +357,67 @@ mod tests {
     }
 
     #[test]
-    fn only_videos_with_sound_ask_the_optimizer_for_a_frame() {
+    fn reference_pictures_get_the_reference_prompt_and_numbered_lines() {
+        let target = VideoPromptTarget {
+            sound: true,
+            pictures: vec![
+                "Рыжий кот\nс белой грудкой.".to_owned(),
+                "Пожилая женщина в платке.".to_owned(),
+                "Деревенская кухня.".to_owned(),
+                "Лишняя картинка.".to_owned(),
+            ],
+            picture_role: VideoPictureRole::References,
+            orientation: Some(VideoOrientation::Portrait),
+        };
+        let messages = render_video_optimizer_messages("бабушка кормит этого кота", "", &target)
+            .expect("render a video from references");
+        assert!(messages[0].content.contains("subject_definitions"));
+        assert!(messages[0].content.contains("[reference generation]"));
         assert_eq!(
-            video_optimizer_schema(true)["required"],
+            messages[1].content,
+            "Request: бабушка кормит этого кота\nFrame: portrait\nPicture 1: Рыжий кот с белой грудкой.\nPicture 2: Пожилая женщина в платке.\nPicture 3: Деревенская кухня."
+        );
+        assert!(
+            video_optimizer_schema(&target)["properties"]["prompt"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("six"))
+        );
+
+        let text_only = VideoPromptTarget {
+            pictures: Vec::new(),
+            ..target.clone()
+        };
+        assert!(!text_only.uses_references());
+        let messages = render_video_optimizer_messages("кот", "", &text_only).expect("render");
+        assert!(
+            messages[0]
+                .content
+                .contains("integrated_multimodal_description"),
+            "without pictures the reference role changes nothing"
+        );
+        let silent = VideoPromptTarget {
+            sound: false,
+            ..target
+        };
+        let messages = render_video_optimizer_messages("кот", "", &silent).expect("render");
+        assert!(messages[0].content.contains("FastFrames"));
+        assert_eq!(messages[1].content, "Request: кот");
+    }
+
+    #[test]
+    fn only_videos_with_sound_ask_the_optimizer_for_a_frame() {
+        let movie = VideoPromptTarget {
+            sound: true,
+            ..VideoPromptTarget::default()
+        };
+        assert_eq!(
+            video_optimizer_schema(&movie)["required"],
             json!(["input", "orientation", "nsfw_result", "prompt"])
         );
-        assert!(video_optimizer_schema(false)["properties"]["orientation"].is_null());
+        assert!(
+            video_optimizer_schema(&VideoPromptTarget::default())["properties"]["orientation"]
+                .is_null()
+        );
     }
 
     #[test]

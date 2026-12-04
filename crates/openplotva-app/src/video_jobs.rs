@@ -11,7 +11,7 @@ use openplotva_llm::aifarm::AifarmHttpTransport;
 use openplotva_llm::retry::{FailureReason, retryable_reason_from_message};
 use openplotva_media::{
     NsfwResult,
-    video::{VideoOptimize, VideoOrientation, VideoPromptTarget},
+    video::{VideoOptimize, VideoOrientation, VideoPictureRole, VideoPromptTarget},
 };
 use openplotva_server::ACTION_SEND_VIDEO;
 use openplotva_taskman::{
@@ -81,6 +81,8 @@ pub struct VideoRender {
     pub first_frame: Option<String>,
     /// Data URL of the picture the video ends on.
     pub last_frame: Option<String>,
+    /// Data URLs of the pictures whose subjects the video shows in a new scene.
+    pub references: Vec<String>,
 }
 
 impl VideoRender {
@@ -103,6 +105,7 @@ impl VideoRender {
             orientation: self.orientation.map(VideoOrientation::as_str),
             image_b64: self.first_frame.as_deref(),
             last_image_b64: self.last_frame.as_deref(),
+            reference_b64: (!self.references.is_empty()).then_some(self.references.as_slice()),
         }
     }
 }
@@ -184,7 +187,7 @@ pub struct VideoDelivery {
     pub sound: bool,
 }
 
-/// A picture a video starts from or ends on, ready for draw-api and the prompt writer.
+/// A picture of a video with sound, ready for draw-api and the prompt writer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LoadedVideoFrame {
     /// `data:image/...;base64,...`.
@@ -227,8 +230,8 @@ pub trait VideoJobEffects: Send + Sync {
     ) -> VideoJobFuture<'a, Result<Option<i32>, String>>;
 }
 
-/// Longest side of a picture sent to draw-api: it cover-crops to at most 1024×576, and the
-/// farm link is slow.
+/// Longest side of a picture sent to draw-api: frames are cover-cropped to at most 1024×576,
+/// Telegram photos are rarely larger, and the farm link is slow.
 const VIDEO_FRAME_MAX_SIDE: u32 = 1280;
 
 /// Downloads the pictures of a video with sound and describes them for the prompt writer.
@@ -323,7 +326,7 @@ impl<Store> TelegramVideoJobEffects<Store> {
         self
     }
 
-    /// Let videos with sound start from (and end on) chat pictures.
+    /// Let videos with sound use chat pictures.
     #[must_use]
     pub fn with_frames(mut self, frames: TelegramVideoFrames) -> Self {
         self.frames = Some(frames);
@@ -553,7 +556,7 @@ where
         .signal_progress(params.chat_id, params.message_id)
         .await;
     let requested_orientation = VideoOrientation::parse(&params.orientation);
-    let frames = load_video_frames(effects, params).await;
+    let pictures = load_video_pictures(effects, params).await;
     let optimized = optimizer
         .optimize_video_prompt(
             &params.request_text,
@@ -561,10 +564,12 @@ where
             VideoPromptTarget {
                 sound: params.sound,
                 orientation: requested_orientation,
-                pictures: frames
+                pictures: pictures
+                    .loaded
                     .iter()
-                    .map(|frame| frame.description.clone())
+                    .map(|picture| picture.description.clone())
                     .collect(),
+                picture_role: pictures.role,
             },
         )
         .await?;
@@ -577,22 +582,33 @@ where
             .await;
         return Ok(VideoJobOutcome::Blocked { message_id });
     }
-    // A picture sets the frame unless the user asked for one; without pictures the optimizer
-    // infers it, and only portrait differs from the farm's default.
-    let orientation = if frames.is_empty() {
+    // A first frame sets the frame unless the user asked for one. Otherwise the optimizer infers
+    // it (references do not shape the video), and only portrait differs from the farm's default.
+    let from_frames = pictures.role == VideoPictureRole::Frames && !pictures.loaded.is_empty();
+    let orientation = if from_frames {
+        requested_orientation
+    } else {
         requested_orientation
             .or(optimized.orientation)
             .filter(|orientation| *orientation == VideoOrientation::Portrait)
-    } else {
-        requested_orientation
     };
-    let mut frames = frames.into_iter().map(|frame| frame.data_url);
-    let render = VideoRender {
-        sound: params.sound,
-        steps: params.steps,
-        orientation,
-        first_frame: frames.next(),
-        last_frame: frames.next(),
+    let mut data_urls = pictures.loaded.into_iter().map(|picture| picture.data_url);
+    let render = match pictures.role {
+        VideoPictureRole::Frames => VideoRender {
+            sound: params.sound,
+            steps: params.steps,
+            orientation,
+            first_frame: data_urls.next(),
+            last_frame: data_urls.next(),
+            references: Vec::new(),
+        },
+        VideoPictureRole::References => VideoRender {
+            sound: params.sound,
+            steps: params.steps,
+            orientation,
+            references: data_urls.collect(),
+            ..VideoRender::default()
+        },
     };
     let video = generator
         .generate_video(&optimized.prompt, job_id, &render)
@@ -620,8 +636,96 @@ where
     Ok(VideoJobOutcome::Delivered { message_id })
 }
 
-/// The pictures of a video with sound. A picture that cannot be loaded drops them all: the
-/// video is then made from the text alone instead of failing.
+/// The pictures of a video with sound and how the video uses them.
+#[derive(Default)]
+struct VideoPictures {
+    role: VideoPictureRole,
+    loaded: Vec<LoadedVideoFrame>,
+}
+
+async fn load_video_pictures<Effects>(
+    effects: &Effects,
+    params: &VideoGenJobParams,
+) -> VideoPictures
+where
+    Effects: VideoJobEffects + ?Sized,
+{
+    if !params.sound {
+        return VideoPictures::default();
+    }
+    if params.references.is_empty() {
+        return VideoPictures {
+            role: VideoPictureRole::Frames,
+            loaded: load_video_frames(effects, params).await,
+        };
+    }
+    VideoPictures {
+        role: VideoPictureRole::References,
+        loaded: load_video_references(effects, params).await,
+    }
+}
+
+/// draw-api takes up to three references, each within 1:4 to 4:1.
+const MAX_VIDEO_REFERENCES: usize = 3;
+const MAX_REFERENCE_ASPECT: u32 = 4;
+
+/// The references of a video with sound. A picture that cannot be loaded, or that is too long
+/// for draw-api, is left out; without any the video is made from the text alone.
+async fn load_video_references<Effects>(
+    effects: &Effects,
+    params: &VideoGenJobParams,
+) -> Vec<LoadedVideoFrame>
+where
+    Effects: VideoJobEffects + ?Sized,
+{
+    let mut references = Vec::new();
+    for reference in params.references.iter().take(MAX_VIDEO_REFERENCES) {
+        let loaded = effects
+            .load_frame(params, reference)
+            .await
+            .and_then(|loaded| match data_url_dimensions(&loaded.data_url) {
+                Some((width, height))
+                    if width.max(height) <= MAX_REFERENCE_ASPECT * width.min(height) =>
+                {
+                    Ok(loaded)
+                }
+                Some((width, height)) => {
+                    Err(format!("a {width}x{height} picture is longer than 4:1"))
+                }
+                None => Err("the picture does not decode".to_owned()),
+            });
+        match loaded {
+            Ok(loaded) => references.push(loaded),
+            Err(error) => tracing::warn!(
+                chat_id = params.chat_id,
+                message_id = params.message_id,
+                file_unique_id = %reference.file_unique_id,
+                %error,
+                "video reference left out"
+            ),
+        }
+    }
+    references
+}
+
+/// Width and height of a `data:image/...;base64,...` picture.
+fn data_url_dimensions(data_url: &str) -> Option<(u32, u32)> {
+    use base64::Engine as _;
+
+    let (_, payload) = data_url.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+        .filter(|(width, height)| *width > 0 && *height > 0)
+}
+
+/// The first and last frame of a video with sound. A picture that cannot be loaded drops them
+/// all: the video is then made from the text alone instead of failing.
 async fn load_video_frames<Effects>(
     effects: &Effects,
     params: &VideoGenJobParams,
@@ -629,9 +733,6 @@ async fn load_video_frames<Effects>(
 where
     Effects: VideoJobEffects + ?Sized,
 {
-    if !params.sound {
-        return Vec::new();
-    }
     let mut frames = Vec::new();
     for frame in params.frames.iter().take(2) {
         match effects.load_frame(params, frame).await {
@@ -886,8 +987,12 @@ mod tests {
                 if missing {
                     return Err("file is gone".to_owned());
                 }
+                let data_url = match id.strip_prefix("png-") {
+                    Some(size) => png_data_url(size),
+                    None => format!("data:image/jpeg;base64,{id}"),
+                };
                 Ok(LoadedVideoFrame {
-                    data_url: format!("data:image/jpeg;base64,{id}"),
+                    data_url,
                     description: format!("What {id} shows"),
                 })
             })
@@ -963,7 +1068,30 @@ mod tests {
             steps: 0,
             orientation: String::new(),
             frames: Vec::new(),
+            references: Vec::new(),
         }
+    }
+
+    /// A real PNG of `"<width>x<height>"` pixels as a data URL.
+    fn png_data_url(size: &str) -> String {
+        use base64::Engine as _;
+
+        let (width, height) = size.split_once('x').expect("WxH");
+        let picture = image::RgbImage::new(
+            width.parse().expect("width"),
+            height.parse().expect("height"),
+        );
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(picture)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
     }
 
     fn queue_with_job() -> (InMemoryTaskQueue, i64) {
@@ -1415,6 +1543,71 @@ mod tests {
             Some("data:image/jpeg;base64,first")
         );
         assert_eq!(render.last_frame, None);
+    }
+
+    #[tokio::test]
+    async fn references_go_whole_to_draw_api_and_the_optimizer_writes_for_them() {
+        let effects = RecordingEffects::default();
+        let (target, render) = rendered_with(
+            &effects,
+            "",
+            Some(VideoOrientation::Portrait),
+            VideoGenJobParams {
+                sound: true,
+                references: vec![
+                    frame("png-8x8"),
+                    frame("png-20x4"),
+                    frame("png-4x12"),
+                    frame("png-6x6"),
+                ],
+                ..params()
+            },
+        )
+        .await;
+        assert_eq!(
+            *effects.loaded_frames.lock().expect("frames"),
+            ["png-8x8", "png-20x4", "png-4x12"],
+            "draw-api takes three references"
+        );
+        assert_eq!(target.picture_role, VideoPictureRole::References);
+        assert_eq!(
+            target.pictures,
+            ["What png-8x8 shows", "What png-4x12 shows"],
+            "a picture longer than 4:1 is left out"
+        );
+        assert_eq!(
+            render.orientation,
+            Some(VideoOrientation::Portrait),
+            "references do not set the frame; the optimizer's guess is sent"
+        );
+        let body = serde_json::to_value(render.options()).expect("options");
+        assert_eq!(body["reference_b64"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["reference_b64"][0], png_data_url("8x8"));
+        assert!(body.get("image_b64").is_none() && body.get("last_image_b64").is_none());
+        assert_eq!(body["seconds"], 10);
+
+        let effects = RecordingEffects {
+            missing_frames: true,
+            ..RecordingEffects::default()
+        };
+        let (target, render) = rendered_with(
+            &effects,
+            "",
+            None,
+            VideoGenJobParams {
+                sound: true,
+                references: vec![frame("last"), frame("png-6x6")],
+                ..params()
+            },
+        )
+        .await;
+        assert_eq!(
+            target.pictures,
+            ["What png-6x6 shows"],
+            "a reference that cannot be loaded is left out alone"
+        );
+        assert_eq!(render.references, [png_data_url("6x6")]);
+        assert_eq!(render.orientation, None);
     }
 
     #[tokio::test]

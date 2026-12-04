@@ -803,6 +803,10 @@ pub struct DrawApiVideoOptions<'a> {
     /// Data URL of the picture the video ends on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_image_b64: Option<&'a str>,
+    /// Data URLs of the people, animals, objects or places the video shows in a new scene;
+    /// never together with the frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_b64: Option<&'a [String]>,
 }
 
 #[derive(Serialize)]
@@ -9057,6 +9061,7 @@ mod tests {
                 orientation: Some(openplotva_media::video::VideoOrientation::Portrait),
                 first_frame: Some("data:image/jpeg;base64,Zmlyc3Q=".to_owned()),
                 last_frame: None,
+                references: Vec::new(),
             },
         )
         .await

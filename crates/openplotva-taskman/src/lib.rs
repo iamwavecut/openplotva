@@ -521,9 +521,12 @@ pub struct VideoGenJobParams {
     pub orientation: String,
     /// Pictures a video with sound starts from and, with two, ends on.
     pub frames: Vec<VideoFrameRef>,
+    /// Pictures of the people, animals, objects or places a video with sound shows in a new
+    /// scene; never together with `frames`.
+    pub references: Vec<VideoFrameRef>,
 }
 
-/// A Telegram picture a video starts from or ends on.
+/// A Telegram picture a video starts from or ends on, or shows in a new scene.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct VideoFrameRef {
     pub file_id: String,
@@ -2865,6 +2868,7 @@ const VIDEO_JOB_SOUND_META_KEY: &str = "sound";
 const VIDEO_JOB_STEPS_META_KEY: &str = "steps";
 const VIDEO_JOB_ORIENTATION_META_KEY: &str = "orientation";
 const VIDEO_JOB_FRAMES_META_KEY: &str = "frames";
+const VIDEO_JOB_REFERENCES_META_KEY: &str = "references";
 
 #[must_use]
 pub fn new_video_gen_job_at(
@@ -2921,6 +2925,10 @@ fn video_job_meta(params: &VideoGenJobParams) -> serde_json::Value {
         meta[VIDEO_JOB_FRAMES_META_KEY] =
             serde_json::to_value(&params.frames).unwrap_or(serde_json::Value::Null);
     }
+    if !params.references.is_empty() {
+        meta[VIDEO_JOB_REFERENCES_META_KEY] =
+            serde_json::to_value(&params.references).unwrap_or(serde_json::Value::Null);
+    }
     meta
 }
 
@@ -2971,6 +2979,13 @@ pub fn video_gen_job_params_from_payload(
             .unwrap_or_default()
             .to_owned()
     };
+    let meta_pictures = |key: &str| {
+        clip.meta
+            .get(key)
+            .cloned()
+            .and_then(|pictures| serde_json::from_value(pictures).ok())
+            .unwrap_or_default()
+    };
     Ok(VideoGenJobParams {
         chat_id: telegram_data.chat_id,
         message_id: telegram_data.message_id,
@@ -2992,12 +3007,8 @@ pub fn video_gen_job_params_from_payload(
             .and_then(|steps| u8::try_from(steps).ok())
             .unwrap_or(0),
         orientation: meta_text(VIDEO_JOB_ORIENTATION_META_KEY),
-        frames: clip
-            .meta
-            .get(VIDEO_JOB_FRAMES_META_KEY)
-            .cloned()
-            .and_then(|frames| serde_json::from_value(frames).ok())
-            .unwrap_or_default(),
+        frames: meta_pictures(VIDEO_JOB_FRAMES_META_KEY),
+        references: meta_pictures(VIDEO_JOB_REFERENCES_META_KEY),
     })
 }
 
@@ -5159,6 +5170,19 @@ mod tests {
         assert_eq!(
             crate::video_gen_job_params_from_payload(&movie.data)?,
             params
+        );
+        let with_references = VideoGenJobParams {
+            frames: Vec::new(),
+            references: params.frames.clone(),
+            ..params.clone()
+        };
+        let movie = new_video_gen_job_at(with_references.clone(), now);
+        let meta = &movie.data.image_data.as_ref().expect("movie data").meta;
+        assert_eq!(meta["references"][1]["file_unique_id"], "last");
+        assert!(meta.get("frames").is_none());
+        assert_eq!(
+            crate::video_gen_job_params_from_payload(&movie.data)?,
+            with_references
         );
 
         let clip = new_video_gen_job_at(
