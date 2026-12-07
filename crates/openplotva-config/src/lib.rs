@@ -285,7 +285,7 @@ pub const DEFAULT_LLM_PROVIDER_MAX_TOKENS: i32 = 8192;
 pub const DEFAULT_LLM_PROVIDER_TASK_TIMEOUT_SECONDS: i32 = 600;
 
 /// Qwen3.8 model exposed by the dedicated GPU2 NInfer service.
-pub const DEFAULT_NINFER_MODEL: &str = "qwen3.8-27b";
+pub const DEFAULT_NINFER_MODEL: &str = "qwen4-35b-a3b";
 
 /// Discovery service for the dedicated GPU2 NInfer endpoint.
 pub const DEFAULT_NINFER_DISCOVERY_SERVICE_NAME: &str = "llm-openai-qwen38-ninfer";
@@ -4254,7 +4254,7 @@ mod tests {
         // compatibility key; the provider is auto-registered, so the config-level
         // providers list stays empty.
         assert_eq!(config.llm.agentic.reasoner_provider, "qwen-reasoner");
-        assert_eq!(super::DEFAULT_NINFER_MODEL, "qwen3.8-27b");
+        assert_eq!(super::DEFAULT_NINFER_MODEL, "qwen4-35b-a3b");
         assert_eq!(
             super::DEFAULT_NINFER_DISCOVERY_SERVICE_NAME,
             "llm-openai-qwen38-ninfer"

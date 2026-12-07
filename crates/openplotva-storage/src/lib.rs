@@ -10239,6 +10239,26 @@ mod tests {
     }
 
     #[test]
+    fn gpu2_qwen4_rename_keeps_the_rows_and_is_reversible() {
+        const UP: &str = include_str!("../../../migrations/216_gpu2_qwen4_model.up.sql");
+        const DOWN: &str = include_str!("../../../migrations/216_gpu2_qwen4_model.down.sql");
+
+        for value in [
+            "SET model_name = 'qwen4-35b-a3b'",
+            "provider.name IN ('aifarm-ninfer-gpu2', 'aifarm-vision-ninfer')",
+            "AND model.model_name = 'qwen3.8-27b'",
+            "gpu2_qwen4_v1_previous",
+        ] {
+            assert!(UP.contains(value), "missing GPU2 Qwen4 contract {value}");
+        }
+        for statement in ["INSERT INTO", "DELETE FROM", "workflow_assignments"] {
+            assert!(!UP.contains(statement), "unexpected {statement}");
+        }
+        assert!(DOWN.contains("SET model_name = 'qwen3.8-27b'"));
+        assert!(DOWN.contains("WHERE config ? 'gpu2_qwen4_v1_previous'"));
+    }
+
+    #[test]
     fn gpu2_history_summary_routing_is_scoped_and_reversible() {
         const UP: &str =
             include_str!("../../../migrations/196_gpu2_history_summary_routing.up.sql");

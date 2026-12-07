@@ -584,8 +584,8 @@ mod tests {
         assert_eq!(cfg.client.service_name, "llm-openai-qwen38-ninfer");
         assert_eq!(cfg.client.endpoint_name, "chat_completions");
         assert_eq!(cfg.client.runtime_hint, "ninfer");
-        assert_eq!(cfg.model, "qwen3.8-27b");
-        assert_eq!(cfg.client.default_model, "qwen3.8-27b");
+        assert_eq!(cfg.model, "qwen4-35b-a3b");
+        assert_eq!(cfg.client.default_model, "qwen4-35b-a3b");
         assert_eq!(cfg.include_reasoning, Some(false));
         assert_eq!(cfg.enable_thinking, Some(false));
     }

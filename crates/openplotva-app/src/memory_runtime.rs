@@ -3806,6 +3806,10 @@ impl RoutedSubjectMerger {
     }
 }
 
+/// Fresh samples one memory call may take after the model answered in a wrong shape.
+/// Extraction has a single route, and a failed run waits at least a minute.
+const MEMORY_MODEL_OUTPUT_RETRIES: usize = 2;
+
 impl RoutedMemoryExtractor {
     #[must_use]
     pub fn new(walker: RoutedAttemptWalker, config: &AppConfig) -> Self {
@@ -3814,7 +3818,7 @@ impl RoutedMemoryExtractor {
             .redaction_enabled
             .then(|| RoutedDiscoveryRedactor::new(walker.clone(), config));
         Self {
-            walker,
+            walker: walker.with_model_output_retries(MEMORY_MODEL_OUTPUT_RETRIES),
             config: config.clone(),
             redactor,
         }
