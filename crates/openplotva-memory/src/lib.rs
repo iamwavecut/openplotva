@@ -1471,6 +1471,9 @@ pub enum DecodeExtractionError {
     /// Response did not contain a decodable object.
     #[error("decode memory extractor response")]
     Decode,
+    /// The decoded object is not an extraction answer.
+    #[error("memory extractor response has no candidate_cards")]
+    MissingCards,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -1673,20 +1676,42 @@ fn decode_extraction_object(raw: &str) -> Result<ExtractOutput, DecodeExtraction
     if end <= start {
         return Err(DecodeExtractionError::Decode);
     }
-    let object = &trimmed[start..=end];
-    if let Ok(parsed) = serde_json::from_str(object) {
-        return Ok(parsed);
-    }
-    if let Some((mut parsed, fields)) =
-        decode_with_stringified_arrays::<ExtractOutput>(object, EXTRACTION_ARRAY_FIELDS)
-    {
-        parsed.stringified_fields = fields;
-        return Ok(parsed);
-    }
     // A response truncated at the model's output cap ends mid-structure. Keep the
     // longest prefix that closes cleanly (dropping the incomplete trailing element)
     // rather than losing the whole batch; fall back to Decode if nothing parses.
-    salvage_truncated_json(&trimmed[start..]).ok_or(DecodeExtractionError::Decode)
+    let value = serde_json::from_str(&trimmed[start..=end])
+        .ok()
+        .or_else(|| salvage_truncated_json(&trimmed[start..]))
+        .ok_or(DecodeExtractionError::Decode)?;
+    let answer = extraction_answer(value).ok_or(DecodeExtractionError::MissingCards)?;
+    if let Ok(parsed) = ExtractOutput::deserialize(&answer) {
+        return Ok(parsed);
+    }
+    let (mut parsed, fields) =
+        decode_with_stringified_arrays::<ExtractOutput>(answer, EXTRACTION_ARRAY_FIELDS)
+            .ok_or(DecodeExtractionError::Decode)?;
+    parsed.stringified_fields = fields;
+    Ok(parsed)
+}
+
+/// The object holding the answer: the arguments themselves, or the single argument
+/// a model wrapped the whole answer in (`{"best_answer": {…}}`). Every field of
+/// `ExtractOutput` has a default, so an object of another shape would otherwise
+/// decode as "nothing to remember".
+fn extraction_answer(value: Value) -> Option<Value> {
+    const CARDS: &str = "candidate_cards";
+    if value.get(CARDS).is_some() {
+        return Some(value);
+    }
+    let Value::Object(arguments) = value else {
+        return None;
+    };
+    let mut nested = arguments
+        .into_iter()
+        .map(|(_, argument)| argument)
+        .filter(|argument| argument.get(CARDS).is_some());
+    let answer = nested.next()?;
+    nested.next().is_none().then_some(answer)
 }
 
 const EXTRACTION_ARRAY_FIELDS: &[&str] = &[
@@ -1702,10 +1727,9 @@ const EXTRACTION_ARRAY_FIELDS: &[&str] = &[
 /// Parse such top-level fields once (a blank string counts as an empty array)
 /// and decode the object again, reporting which fields needed it.
 fn decode_with_stringified_arrays<T: serde::de::DeserializeOwned>(
-    object: &str,
+    mut value: Value,
     fields: &[&str],
 ) -> Option<(T, Vec<String>)> {
-    let mut value: Value = serde_json::from_str(object).ok()?;
     let map = value.as_object_mut()?;
     let mut parsed_fields = Vec::new();
     for field in fields {
@@ -1967,9 +1991,9 @@ pub fn decode_subject_merge_plan(raw: &str) -> Result<SubjectMergePlan, DecodeEx
     if let Ok(parsed) = serde_json::from_str(object) {
         return Ok(parsed);
     }
-    if let Some((mut parsed, fields)) =
-        decode_with_stringified_arrays::<SubjectMergePlan>(object, SUBJECT_MERGE_ARRAY_FIELDS)
-    {
+    if let Some((mut parsed, fields)) = serde_json::from_str(object).ok().and_then(|value| {
+        decode_with_stringified_arrays::<SubjectMergePlan>(value, SUBJECT_MERGE_ARRAY_FIELDS)
+    }) {
         parsed.stringified_fields = fields;
         return Ok(parsed);
     }
@@ -2447,9 +2471,9 @@ pub fn decode_resolution_plan(raw: &str) -> Result<ResolutionPlan, DecodeExtract
     if let Ok(parsed) = serde_json::from_str(object) {
         return Ok(parsed);
     }
-    if let Some((mut parsed, fields)) =
-        decode_with_stringified_arrays::<ResolutionPlan>(object, RESOLUTION_ARRAY_FIELDS)
-    {
+    if let Some((mut parsed, fields)) = serde_json::from_str(object).ok().and_then(|value| {
+        decode_with_stringified_arrays::<ResolutionPlan>(value, RESOLUTION_ARRAY_FIELDS)
+    }) {
         parsed.stringified_fields = fields;
         return Ok(parsed);
     }
@@ -4379,7 +4403,7 @@ mod tests {
         )
         .expect("direct");
         let embedded = decode_extraction_json(
-            "prefix\n{\"episode_summary\":\"готово\",\"topics\":[\"memory\"]}\nsuffix",
+            "prefix\n{\"episode_summary\":\"готово\",\"topics\":[\"memory\"],\"candidate_cards\":[]}\nsuffix",
         )
         .expect("embedded");
         let null = decode_extraction_json("null").expect("null");
@@ -4387,6 +4411,56 @@ mod tests {
         assert_eq!(direct.episode_summary, "готово");
         assert_eq!(embedded.topics, vec!["memory"]);
         assert_eq!(null, ExtractOutput::default());
+    }
+
+    #[test]
+    fn decode_extraction_json_unwraps_an_answer_nested_in_one_argument() {
+        let wrapped = decode_extraction_json(
+            r#"{"best_answer":{"episode_summary":"чай","topics":["чай"],"participants":[],"candidate_cards":[{"subject":"Ann","fact_text":"Ann likes tea"}],"resolutions":[],"links":[]},"reasoning":"one durable fact"}"#,
+        )
+        .expect("wrapped");
+        assert_eq!(wrapped.episode_summary, "чай");
+        assert_eq!(wrapped.candidate_cards.len(), 1);
+        assert_eq!(wrapped.candidate_cards[0].subject, "Ann");
+
+        let stringified = decode_extraction_json(
+            r#"{"best_answer":{"topics":"[\"чай\"]","candidate_cards":"[]"}}"#,
+        )
+        .expect("wrapped with stringified arrays");
+        assert_eq!(stringified.topics, vec!["чай"]);
+        assert_eq!(
+            stringified.stringified_fields,
+            vec!["topics", "candidate_cards"]
+        );
+
+        let truncated = decode_extraction_json(
+            r#"{"best_answer":{"candidate_cards":[{"subject":"Ann","fact_text":"Ann likes tea"},{"subject":"Bob"#,
+        )
+        .expect("wrapped and truncated");
+        assert_eq!(truncated.candidate_cards.len(), 1);
+
+        let extra = decode_extraction_json(
+            r#"{"best_message_ids":[15],"candidate_cards":[{"subject":"Ann"}]}"#,
+        )
+        .expect("extra argument beside the answer");
+        assert_eq!(extra.candidate_cards.len(), 1);
+    }
+
+    #[test]
+    fn decode_extraction_json_rejects_an_answer_without_candidate_cards() {
+        for raw in [
+            "{}",
+            r#"{"intended_function":"memory_extraction","error":"The tool call markup was malformed, so nothing was executed."}"#,
+            r#"{"cards":[{"id":1,"subject":"Ann"}],"topics":["чай"],"participants":[],"resolutions":[],"links":[]}"#,
+            r#"{"first":{"candidate_cards":[]},"second":{"candidate_cards":[]}}"#,
+            r#"{"episode_summary":"обрыв","links":[{"relation":"same"}],"participants":["Ann"#,
+        ] {
+            assert_eq!(
+                decode_extraction_json(raw).err(),
+                Some(DecodeExtractionError::MissingCards),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

@@ -260,6 +260,7 @@ const RETRYABLE_MESSAGE_RULES: &[(FailureReason, &[&str])] = &[
             "no tool calls",
             "output token budget exhausted",
             "returned reasoning without final content",
+            "memory extractor response has no candidate_cards",
         ],
     ),
     (
@@ -423,6 +424,10 @@ mod tests {
             (
                 "extract memory batch: decode memory extractor response".to_owned(),
                 FailureReason::ProviderProtocolError,
+            ),
+            (
+                openplotva_memory::DecodeExtractionError::MissingCards.to_string(),
+                FailureReason::ModelOutputRejected,
             ),
         ];
 
