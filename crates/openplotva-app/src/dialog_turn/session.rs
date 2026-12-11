@@ -409,7 +409,9 @@ fn adopt_generation_request(context: &mut ToolContext, message_id: i32, text: &s
     context.message_meta.requested_tool = meta.requested_tool;
     context.message_meta.draw_request = meta.draw_request;
     context.message_meta.admin_command = meta.admin_command;
-    context.message_meta.attachments = meta.attachments;
+    if !meta.attachments.is_empty() {
+        context.message_meta.attachments = meta.attachments;
+    }
 }
 
 fn generation_queue_confirmed(calls: &[ToolCall]) -> bool {
@@ -452,7 +454,7 @@ fn media_reply_rejection(text: &str, queue_confirmed: bool) -> Option<&'static s
         );
     }
     (!queue_confirmed && openplotva_dialog::reply_shape::announces_queued_generation(text))
-        .then_some("The tools did not confirm a queued generation. Do not say that it is queued or running.")
+        .then_some("The tools did not confirm a queued generation. If the user asked for one, call its tool now. Otherwise do not say that anything is queued or running.")
 }
 
 fn record_rejected_final(agent: &mut openplotva_agent::AgentLoop, text: &str, reason: &str) {
@@ -1008,7 +1010,7 @@ where
                         reason: openplotva_llm::retry::FailureReason::ModelOutputRejected,
                         codes,
                         error,
-                        max_attempts: if missing_tool.is_some() {
+                        max_attempts: if missing_tool.is_some() || rejected_reply.is_some() {
                             ctx.max_llm_job_attempts.clamp(1, GENERATION_ACTION_MISSING_MAX_ATTEMPTS)
                         } else {
                             ctx.max_llm_job_attempts.max(1)
@@ -2873,6 +2875,28 @@ mod tests {
     use openplotva_dialog::{ToolboxFuture, VisionRequest};
 
     use super::*;
+
+    #[test]
+    fn media_routing_keeps_the_current_picture_for_a_text_follow_up() {
+        let picture = |id: &str| openplotva_core::ChatAttachment {
+            kind: "image".to_owned(),
+            source: "message".to_owned(),
+            file_unique_id: id.to_owned(),
+            ..Default::default()
+        };
+        let mut context = ToolContext::default();
+        context.message_meta.attachments = vec![picture("photo")];
+        adopt_generation_request(&mut context, 2, "Оживи её", &serde_json::json!({}));
+        assert_eq!(context.message_id, 2);
+        assert_eq!(context.message_meta.attachments, vec![picture("photo")]);
+        adopt_generation_request(
+            &mut context,
+            3,
+            "А теперь эту",
+            &serde_json::json!({"attachments": [picture("second")]}),
+        );
+        assert_eq!(context.message_meta.attachments, vec![picture("second")]);
+    }
 
     #[test]
     fn media_routing_queue_status_confirms_only_the_requesters_work() {

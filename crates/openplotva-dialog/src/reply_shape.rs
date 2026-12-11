@@ -182,6 +182,7 @@ pub fn announces_queued_generation(reply: &str) -> bool {
         let queued = tokens.windows(2).enumerate().any(|(index, pair)| {
             matches!(pair, ["в", "очереди" | "очередь" | "работе" | "работу"])
                 && !tokens[..index].contains(&"не")
+                && tokens.get(index + 2) != Some(&"нет")
                 && !tokens[index.saturating_sub(3)..index]
                     .iter()
                     .any(|token| matches!(*token, "будет" | "будут"))
@@ -495,6 +496,7 @@ mod tests {
             "Не удалось поставить твой новый ролик в очередь.",
             "В очереди видеокарта и чайник.",
             "Если ролик в очереди, немного подождём.",
+            "Пока что только картинки, видео в очереди нет.",
         ] {
             assert!(!announces_queued_generation(reply), "{reply}");
         }

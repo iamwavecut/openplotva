@@ -1918,12 +1918,7 @@ where
             format!("Requested tool: draw_api. Prompt: {}", parsed.rest_text),
             parsed.rest_text.trim().to_owned(),
         ))
-    } else if let Some(topic) = direct_song_shortcut_topic(
-        invocation,
-        parsed.is_addressed,
-        &first_word_lower,
-        &parsed.rest_text,
-    ) {
+    } else if let Some(topic) = direct_song_shortcut_topic(invocation, &parsed.rest_text) {
         Some((
             "generate_song",
             format!(
@@ -2019,15 +2014,14 @@ where
     })
 }
 
+/// Only `/song` and the admin `!` shortcut name the song tool: a requested tool is forced, and
+/// a plain leading «песня» is mostly talk about a song.
 fn direct_song_shortcut_topic(
     invocation: Option<GenerationInvocation>,
-    is_addressed: bool,
-    first_word_lower: &str,
     rest_text: &str,
 ) -> Option<String> {
-    let song_command =
-        invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Song);
-    (song_command || (is_addressed && is_plain_song_alias(first_word_lower)))
+    invocation
+        .is_some_and(|invocation| invocation.command == GenerationCommand::Song)
         .then(|| rest_text.trim().to_owned())
 }
 
@@ -2253,10 +2247,6 @@ fn command_usage_hint_plan(
             message_id: i64::from(message_id),
         },
     }
-}
-
-fn is_plain_song_alias(first_word: &str) -> bool {
-    matches!(first_word.trim(), "song" | "песня")
 }
 
 fn telegram_chat_is_private(chat: &TelegramChat) -> bool {
@@ -6863,7 +6853,6 @@ mod tests {
         for (text, tool, draw_request) in [
             ("!song neon rain", "generate_song", ""),
             ("/song@plotva_bot neon rain", "generate_song", ""),
-            ("@plotva_bot песня про море", "generate_song", ""),
             (
                 "!video кот ловит снежинку",
                 "make_movie",
@@ -7160,6 +7149,28 @@ mod tests {
             .await?;
             assert!(matches!(route, DialogMessageUpdateRoute::Scheduled { .. }));
             assert!(!scheduler.metas()[0].attachments.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_routing_leaves_talk_about_a_song_to_the_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for text in ["@plotva_bot песня огонь", "@plotva_bot песня про море"]
+        {
+            let scheduler = SchedulerStub::default();
+            let route = handle_dialog_message_update_or_else(
+                &scheduler,
+                &test_config(),
+                group_message_update(text)?,
+                |_| async { Err("unexpected delegation") },
+            )
+            .await?;
+            assert!(
+                matches!(route, DialogMessageUpdateRoute::Scheduled { .. }),
+                "{text}"
+            );
+            assert_eq!(scheduler.metas()[0].requested_tool, "", "{text}");
         }
         Ok(())
     }
