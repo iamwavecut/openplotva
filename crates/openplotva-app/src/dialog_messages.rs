@@ -25,9 +25,9 @@ use openplotva_telegram::{
 };
 use openplotva_updates::{
     FetcherMessageContext, HistoryTextEntry, build_fetcher_message_context,
-    build_history_text_entry, build_message_meta, fetcher_message_text, parse_edit_command,
-    parse_if_addressed, resolve_draw_prompt_from_message, resolve_message_sender,
-    should_handle_addressed_message, should_handle_random_response,
+    build_history_text_entry, build_message_meta, fetcher_message_text, parse_if_addressed,
+    resolve_draw_prompt_from_message, resolve_message_sender, should_handle_addressed_message,
+    should_handle_random_response,
 };
 use rand::RngExt;
 use thiserror::Error;
@@ -695,6 +695,7 @@ impl<Generator, Sender> DirectDrawApiRuntimeEffects<Generator, Sender> {
 pub struct DrawQueueNoticeDispatcherSender {
     queue: Arc<DispatcherQueue>,
     next_virtual_id: VirtualIdFactory,
+    rewriter: Option<Arc<dyn crate::notice_rewrite::NoticeRewriter>>,
 }
 
 impl DrawQueueNoticeDispatcherSender {
@@ -703,7 +704,35 @@ impl DrawQueueNoticeDispatcherSender {
         Self {
             queue,
             next_virtual_id: monotonic_virtual_id_factory("draw-queue-notice-vmsg"),
+            rewriter: None,
         }
+    }
+
+    /// Reword notices in the chat's voice; the fixed text stays the fallback.
+    #[must_use]
+    pub fn with_rewriter(
+        mut self,
+        rewriter: Arc<dyn crate::notice_rewrite::NoticeRewriter>,
+    ) -> Self {
+        self.rewriter = Some(rewriter);
+        self
+    }
+
+    /// The reworded notice as Telegram HTML, or the fixed text in its own render mode.
+    async fn notice_text(
+        &self,
+        chat_id: i64,
+        request_text: &str,
+        notice: &crate::notice_rewrite::ServiceNotice,
+        fixed_text: String,
+        fixed_render_as: String,
+    ) -> (String, String) {
+        if let Some(rewriter) = self.rewriter.as_deref()
+            && let Some(text) = rewriter.rewrite(chat_id, request_text, notice).await
+        {
+            return (text, TELEGRAM_PARSE_MODE_HTML.to_owned());
+        }
+        (fixed_text, fixed_render_as)
     }
 }
 
@@ -728,13 +757,22 @@ impl crate::dialog_tools::DrawQueueNoticeSender for DrawQueueNoticeDispatcherSen
                 id: chat_id,
                 is_forum: is_topic_message,
             };
+            let (text, render_as) = self
+                .notice_text(
+                    chat_id,
+                    &notice.request_text,
+                    &notice.notice,
+                    notice.text,
+                    notice.render_as,
+                )
+                .await;
             let request = TextMessageRequest {
                 chat: Some(chat),
                 message_thread_id,
                 disable_notification: false,
                 allow_sending_without_reply: Some(true),
-                text: notice.text,
-                render_as: notice.render_as,
+                text,
+                render_as,
                 reply_markup: None,
             };
             let reply_to = ReplyMessageRef {
@@ -777,13 +815,22 @@ impl crate::dialog_tools::ImageFallbackNoticeSender for DrawQueueNoticeDispatche
                 id: request.chat_id,
                 is_forum: request.thread_id.is_some(),
             };
+            let (text, render_as) = self
+                .notice_text(
+                    request.chat_id,
+                    &request.message_text,
+                    &crate::notice_rewrite::ServiceNotice::VipEditFallback,
+                    crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE.to_owned(),
+                    String::new(),
+                )
+                .await;
             let message = TextMessageRequest {
                 chat: Some(chat),
                 message_thread_id,
                 disable_notification: false,
                 allow_sending_without_reply: Some(true),
-                text: crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE.to_owned(),
-                render_as: String::new(),
+                text,
+                render_as,
                 reply_markup: None,
             };
             let reply_to = ReplyMessageRef {
@@ -1910,11 +1957,6 @@ where
         }
         context.meta.attachments.extend(attachments);
     }
-    let reply_context = reply_image_context(message);
-    let editable = context_has_editable_image(&context)
-        || reply_context
-            .as_ref()
-            .is_some_and(context_has_editable_image);
     let intent = if is_direct_draw_api_shortcut(&first_word_lower)
         && config.admin_ids.contains(&context.meta.sender_id)
     {
@@ -1923,12 +1965,7 @@ where
             format!("Requested tool: draw_api. Prompt: {}", parsed.rest_text),
             parsed.rest_text.trim().to_owned(),
         ))
-    } else if let Some(topic) = direct_song_shortcut_topic(
-        invocation,
-        parsed.is_addressed,
-        &first_word_lower,
-        &parsed.rest_text,
-    ) {
+    } else if let Some(topic) = direct_song_shortcut_topic(invocation, &parsed.rest_text) {
         Some((
             "generate_song",
             format!(
@@ -1947,31 +1984,18 @@ where
             parsed.rest_text.trim().to_owned(),
         ))
     } else {
-        direct_image_shortcut(
-            message,
-            parsed.is_addressed,
-            &first_word_lower,
-            &parsed.rest_text,
-            editable,
-            invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Draw),
-        )
-        .map(|action| match action {
-            DirectImageShortcut::Draw(prompt) => (
+        let draw_prompt =
+            if invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Draw) {
+                Some(parsed.rest_text.trim().to_owned())
+            } else {
+                resolve_draw_prompt_from_message(message, &first_word_lower, &parsed.rest_text)
+            };
+        draw_prompt.map(|prompt| {
+            (
                 "draw_image",
                 format!("Requested tool: draw_image. Prompt: {prompt}"),
                 prompt,
-            ),
-            DirectImageShortcut::Edit(prompt) => (
-                "draw_image",
-                format!(
-                    "Requested tool: draw_image with source attachments. Edit: {}",
-                    resolve_direct_image_edit_prompt(
-                        &prompt,
-                        reply_context.as_ref().unwrap_or(&context)
-                    )
-                ),
-                String::new(),
-            ),
+            )
         })
     };
     if let Some((tool, intent, draw_request)) = intent {
@@ -2037,15 +2061,14 @@ where
     })
 }
 
+/// Only `/song` and the admin `!` shortcut name the song tool: a requested tool is forced, and
+/// a plain leading «песня» is mostly talk about a song.
 fn direct_song_shortcut_topic(
     invocation: Option<GenerationInvocation>,
-    is_addressed: bool,
-    first_word_lower: &str,
     rest_text: &str,
 ) -> Option<String> {
-    let song_command =
-        invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Song);
-    (song_command || (is_addressed && is_plain_song_alias(first_word_lower)))
+    invocation
+        .is_some_and(|invocation| invocation.command == GenerationCommand::Song)
         .then(|| rest_text.trim().to_owned())
 }
 
@@ -2273,10 +2296,6 @@ fn command_usage_hint_plan(
     }
 }
 
-fn is_plain_song_alias(first_word: &str) -> bool {
-    matches!(first_word.trim(), "song" | "песня")
-}
-
 fn telegram_chat_is_private(chat: &TelegramChat) -> bool {
     matches!(chat, TelegramChat::Private(_))
 }
@@ -2354,43 +2373,6 @@ pub(crate) fn sent_message_history_entry(
     build_history_text_entry(message, &original_text, meta, bot_id)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum DirectImageShortcut {
-    Draw(String),
-    Edit(String),
-}
-
-fn direct_image_shortcut(
-    message: &carapax::types::Message,
-    is_addressed: bool,
-    first_word_lower: &str,
-    rest_text: &str,
-    has_edit_target: bool,
-    draw_command: bool,
-) -> Option<DirectImageShortcut> {
-    let edit_text = if rest_text.trim().is_empty() {
-        first_word_lower.to_owned()
-    } else {
-        format!("{first_word_lower} {rest_text}")
-    };
-    if has_edit_target && let Some(prompt) = parse_edit_command(&edit_text) {
-        return Some(DirectImageShortcut::Edit(prompt));
-    }
-    if draw_command {
-        return Some(DirectImageShortcut::Draw(rest_text.trim().to_owned()));
-    }
-    is_addressed
-        .then(|| resolve_draw_prompt_from_message(message, first_word_lower, rest_text))?
-        .map(DirectImageShortcut::Draw)
-}
-
-fn reply_image_context(message: &carapax::types::Message) -> Option<FetcherMessageContext> {
-    let Some(TelegramReplyTo::Message(reply)) = message.reply_to.as_ref() else {
-        return None;
-    };
-    Some(build_fetcher_message_context(reply))
-}
-
 fn capture_media_group_image_for_message_and_reply(
     image_scheduler: Option<&dyn ImageScheduler>,
     message: &carapax::types::Message,
@@ -2428,30 +2410,6 @@ fn message_media_group_id(message: &carapax::types::Message) -> String {
         .media_group_id
         .as_deref()
         .unwrap_or_default()
-        .trim()
-        .to_owned()
-}
-
-fn context_has_editable_image(context: &FetcherMessageContext) -> bool {
-    context.meta.attachments.iter().any(|attachment| {
-        attachment.source.trim() == "message"
-            && attachment.kind.trim() == "image"
-            && !attachment.file_unique_id.trim().is_empty()
-    })
-}
-
-fn resolve_direct_image_edit_prompt(prompt: &str, image_context: &FetcherMessageContext) -> String {
-    let prompt = prompt.trim();
-    if !prompt.is_empty() {
-        return prompt.to_owned();
-    }
-
-    let caption = image_context.text.trim();
-    if caption.is_empty() {
-        return String::new();
-    }
-    parse_edit_command(caption)
-        .unwrap_or_else(|| caption.to_owned())
         .trim()
         .to_owned()
 }
@@ -2570,7 +2528,7 @@ where
         .is_some_and(|settings| settings.disable_random_reactivity)
 }
 
-fn dialog_context_has_payload(context: &openplotva_updates::FetcherMessageContext) -> bool {
+fn dialog_context_has_payload(context: &FetcherMessageContext) -> bool {
     !context.text.trim().is_empty()
         || !context.original_text.trim().is_empty()
         || !context.meta.annotation.trim().is_empty()
@@ -6942,7 +6900,6 @@ mod tests {
         for (text, tool, draw_request) in [
             ("!song neon rain", "generate_song", ""),
             ("/song@plotva_bot neon rain", "generate_song", ""),
-            ("@plotva_bot песня про море", "generate_song", ""),
             (
                 "!video кот ловит снежинку",
                 "make_movie",
@@ -7239,6 +7196,52 @@ mod tests {
             .await?;
             assert!(matches!(route, DialogMessageUpdateRoute::Scheduled { .. }));
             assert!(!scheduler.metas()[0].attachments.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_routing_leaves_talk_about_a_song_to_the_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for text in ["@plotva_bot песня огонь", "@plotva_bot песня про море"]
+        {
+            let scheduler = SchedulerStub::default();
+            let route = handle_dialog_message_update_or_else(
+                &scheduler,
+                &test_config(),
+                group_message_update(text)?,
+                |_| async { Err("unexpected delegation") },
+            )
+            .await?;
+            assert!(
+                matches!(route, DialogMessageUpdateRoute::Scheduled { .. }),
+                "{text}"
+            );
+            assert_eq!(scheduler.metas()[0].requested_tool, "", "{text}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_routing_leaves_photo_changes_to_the_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for update in [
+            photo_caption_update("Сделай видео, как трамвай уезжает")?,
+            reply_photo_text_update("@plotva_bot Сделай гифку", "Трамвай")?,
+            photo_caption_update("Сделай фон светлее")?,
+        ] {
+            let scheduler = SchedulerStub::default();
+            let route = handle_dialog_message_update_or_else(
+                &scheduler,
+                &test_config(),
+                update,
+                |_| async { Err("unexpected delegation") },
+            )
+            .await?;
+            assert!(matches!(route, DialogMessageUpdateRoute::Scheduled { .. }));
+            let metas = scheduler.metas();
+            assert!(!metas[0].attachments.is_empty());
+            assert_ne!(metas[0].requested_tool, "draw_image");
         }
         Ok(())
     }
@@ -7581,6 +7584,11 @@ mod tests {
                 text: "Заказ записан в очередь".to_owned(),
                 render_as: TELEGRAM_PARSE_MODE_HTML.to_owned(),
                 delete_after: Duration::from_secs(300),
+                notice: crate::notice_rewrite::ServiceNotice::DrawQueue {
+                    ahead: 10,
+                    estimated_wait: "8 мин.".to_owned(),
+                },
+                request_text: "нарисуй замок".to_owned(),
             },
         )
         .await;
@@ -7592,6 +7600,102 @@ mod tests {
         assert_eq!(item.chat_id, -100);
         assert!(item.virtual_id.starts_with("draw-queue-notice-vmsg-"));
         assert_eq!(item.ephemeral_delete_after, Some(Duration::from_secs(300)));
+    }
+
+    struct NoticeRewriterStub {
+        written: Option<&'static str>,
+        seen: Mutex<Vec<(i64, String, crate::notice_rewrite::ServiceNotice)>>,
+    }
+
+    impl crate::notice_rewrite::NoticeRewriter for NoticeRewriterStub {
+        fn rewrite<'a>(
+            &'a self,
+            chat_id: i64,
+            request_text: &'a str,
+            notice: &'a crate::notice_rewrite::ServiceNotice,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+            lock(&self.seen).push((chat_id, request_text.to_owned(), notice.clone()));
+            Box::pin(async move { self.written.and_then(|written| notice.render(written)) })
+        }
+    }
+
+    fn sent_notice(queue: &DispatcherQueue) -> serde_json::Value {
+        let item = queue.dequeue_immediate().expect("outbound item");
+        let Some(TelegramOutboundMethod::SendMessage(method)) = item.into_method() else {
+            panic!("expected text message");
+        };
+        serde_json::to_value(method).expect("payload")
+    }
+
+    #[tokio::test]
+    async fn notice_dispatcher_sends_the_reworded_notice_or_the_fixed_text() {
+        let queue = Arc::new(DispatcherQueue::new(DispatcherConfig::default()));
+        let rewriter = Arc::new(NoticeRewriterStub {
+            written: Some("Мур, впереди {ahead}, ждать {wait}. [Лапу сюда]."),
+            seen: Mutex::new(Vec::new()),
+        });
+        let sender = DrawQueueNoticeDispatcherSender::new(Arc::clone(&queue))
+            .with_rewriter(Arc::clone(&rewriter) as _);
+        let queue_notice = crate::dialog_tools::DrawQueueNotice {
+            chat_id: -100,
+            thread_id: None,
+            reply_to_message_id: 78,
+            text: "fixed edit notice".to_owned(),
+            render_as: String::new(),
+            delete_after: Duration::from_secs(60),
+            notice: crate::notice_rewrite::ServiceNotice::DrawQueue {
+                ahead: 10,
+                estimated_wait: "8 мин.".to_owned(),
+            },
+            request_text: "нарисуй замок".to_owned(),
+        };
+        crate::dialog_tools::DrawQueueNoticeSender::send_draw_queue_notice(
+            &sender,
+            queue_notice.clone(),
+        )
+        .await;
+        let payload = sent_notice(&queue);
+        assert_eq!(
+            payload["text"],
+            "Мур, впереди <u>10</u>, ждать <u>8 мин.</u>. <a href=\"https://t.me/PlotvoBot?start=vip\">Лапу сюда</a>."
+        );
+        assert_eq!(payload["parse_mode"], TELEGRAM_PARSE_MODE_HTML);
+        assert_eq!(
+            lock(&rewriter.seen)[0],
+            (
+                -100,
+                "нарисуй замок".to_owned(),
+                queue_notice.notice.clone()
+            )
+        );
+
+        // The VIP fallback notice has no placeholders, so this text loses the VIP
+        // condition and the fixed explanation goes out.
+        crate::dialog_tools::ImageFallbackNoticeSender::send_image_fallback_notice(
+            &sender,
+            &crate::dialog_tools::DrawImageScheduleRequest {
+                chat_id: -100,
+                message_id: 79,
+                message_text: "сделай её ночной".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("notice queued");
+        let payload = sent_notice(&queue);
+        assert_eq!(
+            payload["text"],
+            crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE
+        );
+        assert!(payload.get("parse_mode").is_none());
+        assert_eq!(
+            lock(&rewriter.seen)[1],
+            (
+                -100,
+                "сделай её ночной".to_owned(),
+                crate::notice_rewrite::ServiceNotice::VipEditFallback
+            )
+        );
     }
 
     type ImageTelegramSenderCapture = TelegramMethodCapture;

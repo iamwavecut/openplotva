@@ -2120,6 +2120,83 @@ pub async fn backfill_memory_routing_cascades(pool: &PgPool) -> Result<bool, Sto
     Ok(true)
 }
 
+const NOTICE_REWRITE_ROUTE_KEY: &str = "llm.routing.notice_rewrite_v1";
+
+/// Give `notice_rewrite` the chain `translation` has: both are short user-facing
+/// rewrites of a given text. Runs once, after the translation route exists; the
+/// operator then tunes the two workflows separately. The 2 s fallback reserve lets a
+/// notice wait briefly for a busy primary lane inside its 6 s budget.
+pub async fn backfill_notice_rewrite_route(pool: &PgPool) -> Result<bool, StorageError> {
+    let mut transaction = begin_bootstrap_update(pool).await?;
+    let pool = &mut *transaction;
+    if app_setting_present(&mut *pool, NOTICE_REWRITE_ROUTE_KEY).await? {
+        return Ok(false);
+    }
+    let assignments = list_assignments(&mut *pool).await?;
+    let routed = assignments.iter().any(|assignment| {
+        assignment.workflow_key == crate::notice_rewrite::NOTICE_REWRITE_WORKFLOW
+    });
+    let copies = if routed {
+        Vec::new()
+    } else {
+        notice_rewrite_assignments(&assignments)
+    };
+    if !routed && copies.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO workflows (key, kind, full_routing, lane_priority, fallback_reserve_ms) \
+         VALUES ($1, 'chat', FALSE, 1, 2000) ON CONFLICT (key) DO NOTHING",
+    )
+    .bind(crate::notice_rewrite::NOTICE_REWRITE_WORKFLOW)
+    .execute(&mut *pool)
+    .await?;
+    for input in &copies {
+        insert_assignment(&mut *pool, input).await?;
+    }
+    upsert_app_setting(&mut *pool, NOTICE_REWRITE_ROUTE_KEY, "1").await?;
+    transaction.commit().await?;
+    tracing::info!(
+        assignments = copies.len(),
+        "backfilled the notice rewrite route"
+    );
+    Ok(true)
+}
+
+/// The global `translation` assignments re-keyed to `notice_rewrite`, or nothing when
+/// translation has no enabled primary.
+fn notice_rewrite_assignments(assignments: &[AssignmentRecord]) -> Vec<AssignmentInput> {
+    let translation = assignments
+        .iter()
+        .filter(|assignment| {
+            assignment.workflow_key == crate::llm_translate::TRANSLATION_WORKFLOW
+                && assignment.scope == "global"
+        })
+        .collect::<Vec<_>>();
+    if !translation
+        .iter()
+        .any(|assignment| assignment.enabled && assignment.role == "primary")
+    {
+        return Vec::new();
+    }
+    translation
+        .into_iter()
+        .map(|assignment| AssignmentInput {
+            workflow_key: crate::notice_rewrite::NOTICE_REWRITE_WORKFLOW.to_owned(),
+            scope: assignment.scope.clone(),
+            role: assignment.role.clone(),
+            provider_model_id: assignment.provider_model_id,
+            weight: assignment.weight,
+            fallback_order: assignment.fallback_order,
+            canary_percent: assignment.canary_percent,
+            enabled: assignment.enabled,
+            inference_overrides: json!({ "created_by_notice_rewrite_route_v1": true }),
+            cb_failure_threshold: assignment.cb_failure_threshold,
+            cb_cooldown_ms: assignment.cb_cooldown_ms,
+        })
+        .collect()
+}
+
 async fn replace_memory_workflow_assignments(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     workflow_key: &str,
@@ -2731,6 +2808,37 @@ mod tests {
             cb_failure_threshold: 5,
             cb_cooldown_ms: 30_000,
         }
+    }
+
+    #[test]
+    fn notice_rewrite_copies_the_global_translation_chain() {
+        let mut disabled_primary = assignment(4, "translation", "global", "primary", 12, Some(50));
+        disabled_primary.enabled = false;
+        let assignments = vec![
+            assignment(1, "translation", "global", "primary", 11, Some(100)),
+            assignment(2, "translation", "global", "fallback", 12, None),
+            assignment(3, "translation", "vip", "primary", 13, Some(100)),
+            disabled_primary,
+            assignment(5, "dialog", "global", "primary", 11, Some(100)),
+        ];
+        let copies = notice_rewrite_assignments(&assignments);
+        assert_eq!(
+            copies
+                .iter()
+                .map(|copy| (
+                    copy.workflow_key.as_str(),
+                    copy.role.as_str(),
+                    copy.provider_model_id,
+                    copy.enabled
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("notice_rewrite", "primary", 11, true),
+                ("notice_rewrite", "fallback", 12, true),
+                ("notice_rewrite", "primary", 12, false),
+            ]
+        );
+        assert!(notice_rewrite_assignments(&assignments[1..]).is_empty());
     }
 
     fn dialog_snapshot() -> RoutingSnapshot {

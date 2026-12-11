@@ -2229,9 +2229,20 @@ pub fn reply_has_residual_leak(value: &str) -> bool {
         .iter()
         .any(|token| value.contains(token))
         || outside_code.lines().any(|line| {
-            line.trim_start()
-                .split_once('{')
-                .is_some_and(|(name, _)| is_known_step(name.trim()))
+            let line = line.trim_start();
+            let end = line.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+            end.is_some_and(|end| {
+                let tail = line[end..].trim_start();
+                is_known_step(&line[..end])
+                    && (tail.starts_with(['{', '('])
+                        || tail.split_once(['=', ':']).is_some_and(|(key, _)| {
+                            let key = key.trim_end();
+                            !key.is_empty()
+                                && key
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        }))
+            })
         });
     tool_envelope
         || self_instruction
@@ -5713,6 +5724,7 @@ mod tests {
             "draw_image{caption: Яйцо отца короля, сюрреалистичное, prompt: A giant egg}",
             "Готово <|\"|>",
             "<|tool_call>call:unknown_tool{x:1}<tool_call|>",
+            "send_message text: Поставила в очередь, жди.\ndraw_image caption: Герой prompt: A portrait",
         ] {
             assert!(
                 matches!(
@@ -5722,10 +5734,15 @@ mod tests {
                 "{text}"
             );
         }
-        assert!(matches!(
-            finalize_dialog_reply("Нарисовать через draw_image можно, просто попроси."),
-            DialogReplyOutcome::Reply(_)
-        ));
+        for text in [
+            "Нарисовать через draw_image можно, просто попроси.",
+            "draw_image: так называется инструмент рисования.",
+        ] {
+            assert!(
+                matches!(finalize_dialog_reply(text), DialogReplyOutcome::Reply(_)),
+                "{text}"
+            );
+        }
     }
 
     #[test]

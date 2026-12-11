@@ -1352,9 +1352,7 @@ impl TaskmanDialogToolAdapter {
         kind: DrawQueueNoticeKind,
         plan: ImageGenQueuePlan,
         position: usize,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        thread_id: Option<i32>,
+        reply: QueueNoticeReply,
     ) {
         let Some(sender) = self.draw_queue_notice.as_deref() else {
             return;
@@ -1366,6 +1364,12 @@ impl TaskmanDialogToolAdapter {
             self.queue
                 .estimate_queue_time_for_depth(plan.queue_name, position - 1),
         );
+        let QueueNoticeReply {
+            chat_id,
+            message_id: reply_to_message_id,
+            thread_id,
+            request_text,
+        } = reply;
         let notice = match kind {
             DrawQueueNoticeKind::Generation => DrawQueueNotice {
                 chat_id,
@@ -1374,6 +1378,11 @@ impl TaskmanDialogToolAdapter {
                 text: draw_queue_gen_notice_text(position - 1, &estimated_wait),
                 render_as: openplotva_telegram::TELEGRAM_PARSE_MODE_HTML.to_owned(),
                 delete_after: DRAW_QUEUE_GEN_NOTICE_DELETE_AFTER,
+                notice: crate::notice_rewrite::ServiceNotice::DrawQueue {
+                    ahead: position - 1,
+                    estimated_wait,
+                },
+                request_text,
             },
             DrawQueueNoticeKind::Edit => DrawQueueNotice {
                 chat_id,
@@ -1382,6 +1391,11 @@ impl TaskmanDialogToolAdapter {
                 text: draw_queue_edit_notice_text(position, &estimated_wait),
                 render_as: String::new(),
                 delete_after: DRAW_QUEUE_EDIT_NOTICE_DELETE_AFTER,
+                notice: crate::notice_rewrite::ServiceNotice::EditQueue {
+                    position,
+                    estimated_wait,
+                },
+                request_text,
             },
         };
         sender.send_draw_queue_notice(notice).await;
@@ -1533,6 +1547,7 @@ impl ImageScheduler for TaskmanDialogToolAdapter {
             let user_id = request.user_id;
             let message_id = request.message_id;
             let thread_id = request.thread_id;
+            let request_text = request.message_text.clone();
             let meta = draw_image_job_meta(&request);
             let job = new_image_gen_job_at(
                 ImageGenJobParams {
@@ -1592,9 +1607,12 @@ impl ImageScheduler for TaskmanDialogToolAdapter {
                         DrawQueueNoticeKind::Generation,
                         plan,
                         queue_position,
-                        chat_id,
-                        message_id,
-                        thread_id,
+                        QueueNoticeReply {
+                            chat_id,
+                            message_id,
+                            thread_id,
+                            request_text,
+                        },
                     )
                     .await;
                     Ok(DrawImageScheduleResult {
@@ -1777,6 +1795,7 @@ impl VideoScheduler for TaskmanDialogToolAdapter {
             let user_id = request.user_id;
             let message_id = request.message_id;
             let thread_id = request.thread_id;
+            let request_text = request.message_text.clone();
             if self
                 .task_enqueue_limited(plan.queue_name, chat_id, user_id)
                 .await
@@ -1837,9 +1856,12 @@ impl VideoScheduler for TaskmanDialogToolAdapter {
                         DrawQueueNoticeKind::Generation,
                         plan,
                         queue_position,
-                        chat_id,
-                        message_id,
-                        thread_id,
+                        QueueNoticeReply {
+                            chat_id,
+                            message_id,
+                            thread_id,
+                            request_text,
+                        },
                     )
                     .await;
                     Ok(VideoScheduleResult {
@@ -1922,6 +1944,7 @@ impl TaskmanDialogToolAdapter {
         let user_id = request.user_id;
         let message_id = request.message_id;
         let thread_id = request.thread_id;
+        let request_text = request.message_text.clone();
         let mut job = new_image_edit_job_at(
             ImageEditJobParams {
                 chat_id: request.chat_id,
@@ -1972,9 +1995,12 @@ impl TaskmanDialogToolAdapter {
                     DrawQueueNoticeKind::Edit,
                     plan,
                     queue_position,
-                    chat_id,
-                    message_id,
-                    thread_id,
+                    QueueNoticeReply {
+                        chat_id,
+                        message_id,
+                        thread_id,
+                        request_text,
+                    },
                 )
                 .await;
                 Ok(DrawImageScheduleResult {
@@ -2098,7 +2124,9 @@ pub trait DrawQueueNoticeSender: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
-/// One queue-position notice: an ephemeral reply on the trigger message.
+/// One queue-position notice: an ephemeral reply on the trigger message. `text` and
+/// `render_as` are the fixed wording; `notice` and `request_text` let the sender
+/// reword it in the chat's voice.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DrawQueueNotice {
     pub chat_id: i64,
@@ -2107,6 +2135,17 @@ pub struct DrawQueueNotice {
     pub text: String,
     pub render_as: String,
     pub delete_after: std::time::Duration,
+    pub notice: crate::notice_rewrite::ServiceNotice,
+    pub request_text: String,
+}
+
+/// The message a queue-position notice replies to.
+#[derive(Clone, Debug)]
+struct QueueNoticeReply {
+    chat_id: i64,
+    message_id: i32,
+    thread_id: Option<i32>,
+    request_text: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
