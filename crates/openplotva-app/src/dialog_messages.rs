@@ -25,9 +25,9 @@ use openplotva_telegram::{
 };
 use openplotva_updates::{
     FetcherMessageContext, HistoryTextEntry, build_fetcher_message_context,
-    build_history_text_entry, build_message_meta, fetcher_message_text, parse_edit_command,
-    parse_if_addressed, resolve_draw_prompt_from_message, resolve_message_sender,
-    should_handle_addressed_message, should_handle_random_response,
+    build_history_text_entry, build_message_meta, fetcher_message_text, parse_if_addressed,
+    resolve_draw_prompt_from_message, resolve_message_sender, should_handle_addressed_message,
+    should_handle_random_response,
 };
 use rand::RngExt;
 use thiserror::Error;
@@ -1910,11 +1910,6 @@ where
         }
         context.meta.attachments.extend(attachments);
     }
-    let reply_context = reply_image_context(message);
-    let editable = context_has_editable_image(&context)
-        || reply_context
-            .as_ref()
-            .is_some_and(context_has_editable_image);
     let intent = if is_direct_draw_api_shortcut(&first_word_lower)
         && config.admin_ids.contains(&context.meta.sender_id)
     {
@@ -1947,31 +1942,18 @@ where
             parsed.rest_text.trim().to_owned(),
         ))
     } else {
-        direct_image_shortcut(
-            message,
-            parsed.is_addressed,
-            &first_word_lower,
-            &parsed.rest_text,
-            editable,
-            invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Draw),
-        )
-        .map(|action| match action {
-            DirectImageShortcut::Draw(prompt) => (
+        let draw_prompt =
+            if invocation.is_some_and(|invocation| invocation.command == GenerationCommand::Draw) {
+                Some(parsed.rest_text.trim().to_owned())
+            } else {
+                resolve_draw_prompt_from_message(message, &first_word_lower, &parsed.rest_text)
+            };
+        draw_prompt.map(|prompt| {
+            (
                 "draw_image",
                 format!("Requested tool: draw_image. Prompt: {prompt}"),
                 prompt,
-            ),
-            DirectImageShortcut::Edit(prompt) => (
-                "draw_image",
-                format!(
-                    "Requested tool: draw_image with source attachments. Edit: {}",
-                    resolve_direct_image_edit_prompt(
-                        &prompt,
-                        reply_context.as_ref().unwrap_or(&context)
-                    )
-                ),
-                String::new(),
-            ),
+            )
         })
     };
     if let Some((tool, intent, draw_request)) = intent {
@@ -2354,43 +2336,6 @@ pub(crate) fn sent_message_history_entry(
     build_history_text_entry(message, &original_text, meta, bot_id)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum DirectImageShortcut {
-    Draw(String),
-    Edit(String),
-}
-
-fn direct_image_shortcut(
-    message: &carapax::types::Message,
-    is_addressed: bool,
-    first_word_lower: &str,
-    rest_text: &str,
-    has_edit_target: bool,
-    draw_command: bool,
-) -> Option<DirectImageShortcut> {
-    let edit_text = if rest_text.trim().is_empty() {
-        first_word_lower.to_owned()
-    } else {
-        format!("{first_word_lower} {rest_text}")
-    };
-    if has_edit_target && let Some(prompt) = parse_edit_command(&edit_text) {
-        return Some(DirectImageShortcut::Edit(prompt));
-    }
-    if draw_command {
-        return Some(DirectImageShortcut::Draw(rest_text.trim().to_owned()));
-    }
-    is_addressed
-        .then(|| resolve_draw_prompt_from_message(message, first_word_lower, rest_text))?
-        .map(DirectImageShortcut::Draw)
-}
-
-fn reply_image_context(message: &carapax::types::Message) -> Option<FetcherMessageContext> {
-    let Some(TelegramReplyTo::Message(reply)) = message.reply_to.as_ref() else {
-        return None;
-    };
-    Some(build_fetcher_message_context(reply))
-}
-
 fn capture_media_group_image_for_message_and_reply(
     image_scheduler: Option<&dyn ImageScheduler>,
     message: &carapax::types::Message,
@@ -2428,30 +2373,6 @@ fn message_media_group_id(message: &carapax::types::Message) -> String {
         .media_group_id
         .as_deref()
         .unwrap_or_default()
-        .trim()
-        .to_owned()
-}
-
-fn context_has_editable_image(context: &FetcherMessageContext) -> bool {
-    context.meta.attachments.iter().any(|attachment| {
-        attachment.source.trim() == "message"
-            && attachment.kind.trim() == "image"
-            && !attachment.file_unique_id.trim().is_empty()
-    })
-}
-
-fn resolve_direct_image_edit_prompt(prompt: &str, image_context: &FetcherMessageContext) -> String {
-    let prompt = prompt.trim();
-    if !prompt.is_empty() {
-        return prompt.to_owned();
-    }
-
-    let caption = image_context.text.trim();
-    if caption.is_empty() {
-        return String::new();
-    }
-    parse_edit_command(caption)
-        .unwrap_or_else(|| caption.to_owned())
         .trim()
         .to_owned()
 }
@@ -2570,7 +2491,7 @@ where
         .is_some_and(|settings| settings.disable_random_reactivity)
 }
 
-fn dialog_context_has_payload(context: &openplotva_updates::FetcherMessageContext) -> bool {
+fn dialog_context_has_payload(context: &FetcherMessageContext) -> bool {
     !context.text.trim().is_empty()
         || !context.original_text.trim().is_empty()
         || !context.meta.annotation.trim().is_empty()
@@ -7239,6 +7160,30 @@ mod tests {
             .await?;
             assert!(matches!(route, DialogMessageUpdateRoute::Scheduled { .. }));
             assert!(!scheduler.metas()[0].attachments.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_routing_leaves_photo_changes_to_the_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for update in [
+            photo_caption_update("Сделай видео, как трамвай уезжает")?,
+            reply_photo_text_update("@plotva_bot Сделай гифку", "Трамвай")?,
+            photo_caption_update("Сделай фон светлее")?,
+        ] {
+            let scheduler = SchedulerStub::default();
+            let route = handle_dialog_message_update_or_else(
+                &scheduler,
+                &test_config(),
+                update,
+                |_| async { Err("unexpected delegation") },
+            )
+            .await?;
+            assert!(matches!(route, DialogMessageUpdateRoute::Scheduled { .. }));
+            let metas = scheduler.metas();
+            assert!(!metas[0].attachments.is_empty());
+            assert_ne!(metas[0].requested_tool, "draw_image");
         }
         Ok(())
     }

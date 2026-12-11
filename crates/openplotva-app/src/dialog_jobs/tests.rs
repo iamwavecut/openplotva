@@ -7048,6 +7048,138 @@ fn step_context(request: &openplotva_dialog::ChatStepRequest) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn media_routing_requires_the_tool_requested_by_a_command() -> Result<(), Box<dyn Error>> {
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    for (command, tool) in [
+        ("/video", "make_movie"),
+        ("/gif", "make_video"),
+        ("/song", "generate_song"),
+    ] {
+        let queue = InMemoryTaskQueue::new();
+        let mut params = dialog_params(&format!("{command} Рыба в космосе"));
+        params.meta = serde_json::json!({"requested_tool": tool});
+        queue.assign(DIALOG_AIFARM_QUEUE_NAME, new_dialog_job_at(params, now));
+        let provider = StepProviderStub::with_steps(vec![
+            Ok(step_text("Поставила в очередь.")),
+            Ok(step_tools(
+                "",
+                vec![
+                    (
+                        "wrong-medium",
+                        openplotva_dialog::ToolStep {
+                            step: "draw_image".into(),
+                            prompt: "A fish in space".into(),
+                            caption: "Рыба в космосе".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "unconfirmed-reply",
+                        openplotva_dialog::ToolStep {
+                            step: "send_message".into(),
+                            text: "Уже в очереди.".into(),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            )),
+            Ok(step_tools(
+                "",
+                vec![(
+                    "media",
+                    openplotva_dialog::ToolStep {
+                        step: tool.into(),
+                        topic: "Рыба в космосе".into(),
+                        prompt: "A fish in space".into(),
+                        caption: "Рыба в космосе".into(),
+                        ..Default::default()
+                    },
+                )],
+            )),
+            Ok(step_text("Генерация сейчас недоступна.")),
+        ]);
+        let effects = EffectsStub::default();
+        let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+            crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+            None,
+        );
+        let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+            &queue,
+            &provider,
+            &effects,
+            &BasicDialogInputMaterializer,
+            &NoopDialogToolCallHistoryStore,
+            session_options(now, &outcomes, leaked_session_wiring()),
+        )
+        .await;
+        assert!(report.completed, "{command}: {report:?}");
+        let requests = provider.requests();
+        assert_eq!(requests[0].required_tool.as_deref(), Some(tool));
+        assert_eq!(requests[1].required_tool.as_deref(), Some(tool));
+        assert_eq!(requests[2].required_tool.as_deref(), Some(tool));
+        assert_eq!(requests[3].required_tool, None);
+        assert_eq!(
+            report.session_tool_calls[0]
+                .output
+                .as_ref()
+                .and_then(|output| output["error"]["code"].as_str()),
+            Some("generation_tool_mismatch")
+        );
+        assert!(effects.intermediates().is_empty());
+        assert_eq!(effects.sent()[0].1, "Генерация сейчас недоступна.");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_routing_rejects_unconfirmed_queue_text_and_bare_calls() -> Result<(), Box<dyn Error>>
+{
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    for (draft, can_repair_in_session) in [
+        ("Ролик уже в очереди.", true),
+        ("draw_image(caption=\"Трамвай\")", false),
+        ("make_movie{caption:\"Трамвай\"}", false),
+        (
+            "Поняла, беру первый кадр.\nmake_movie caption=\"Трамвай\"",
+            false,
+        ),
+    ] {
+        let queue = InMemoryTaskQueue::new();
+        queue.assign(
+            DIALOG_AIFARM_QUEUE_NAME,
+            new_dialog_job_at(dialog_params("Плотва, сделай видео с трамваем"), now),
+        );
+        let provider = StepProviderStub::with_steps(vec![
+            Ok(step_text(draft)),
+            Ok(step_text("Пришли исходный кадр.")),
+        ]);
+        let effects = EffectsStub::default();
+        let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+            crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+            None,
+        );
+        let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+            &queue,
+            &provider,
+            &effects,
+            &BasicDialogInputMaterializer,
+            &NoopDialogToolCallHistoryStore,
+            session_options(now, &outcomes, leaked_session_wiring()),
+        )
+        .await;
+        if can_repair_in_session {
+            assert!(report.completed, "{draft}: {report:?}");
+            assert_eq!(effects.sent().len(), 1);
+            assert_eq!(effects.sent()[0].1, "Пришли исходный кадр.");
+        } else {
+            assert!(report.retry_requeued, "{draft}: {report:?}");
+            assert!(effects.sent().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_image_request_repairs_text_into_a_native_draw() -> Result<(), Box<dyn Error>> {
     let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
     for (queued, missing_caption) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -7182,7 +7314,7 @@ async fn explicit_image_request_never_publishes_a_promise_after_exhausted_repair
         report
             .empty_answer_error
             .as_deref()
-            .is_some_and(|error| error.contains("requested image tool"))
+            .is_some_and(|error| error.contains("requested generation tool"))
     );
     Ok(())
 }
@@ -7312,6 +7444,54 @@ async fn pending_image_request_survives_initiator_thanks() -> Result<(), Box<dyn
         let draws = toolbox.draw_requests.lock().expect("draws");
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].context.message_text, "нарисуй рыбу");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_routing_replaces_a_pending_draw_with_a_new_video_request()
+-> Result<(), Box<dyn Error>> {
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    for (text, tool) in [
+        ("Сделай видео с трамваем", ""),
+        ("/video Трамвай", "make_movie"),
+    ] {
+        let queue = InMemoryTaskQueue::new();
+        let mut params = dialog_params("Нарисуй трамвай");
+        params.meta = serde_json::json!({"requested_tool": "draw_image"});
+        let materializer = MaterializerStub::default();
+        materializer
+            .observed
+            .lock()
+            .expect("observed")
+            .push(serde_json::json!({
+                "message_id": params.message_id + 1,
+                "user_id": params.user_id,
+                "message": {"text": text, "meta": {"requested_tool": tool}}
+            }));
+        queue.assign(DIALOG_AIFARM_QUEUE_NAME, new_dialog_job_at(params, now));
+        let provider = StepProviderStub::with_steps(vec![Ok(step_text("Пришли исходный кадр."))]);
+        let effects = EffectsStub::default();
+        let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+            crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+            None,
+        );
+        let mut options = session_options(now, &outcomes, leaked_session_wiring());
+        options.max_regenerations = 0;
+        process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+            &queue,
+            &provider,
+            &effects,
+            &materializer,
+            &NoopDialogToolCallHistoryStore,
+            options,
+        )
+        .await;
+        assert_eq!(
+            provider.requests()[0].required_tool.as_deref(),
+            (!tool.is_empty()).then_some(tool),
+            "{text}"
+        );
     }
     Ok(())
 }

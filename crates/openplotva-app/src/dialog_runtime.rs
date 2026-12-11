@@ -291,6 +291,15 @@ impl ChatStepProvider for RouterChatProvider {
                             if !step_client.supports_native_tools()
                                 && matches!(step_request.tools, ToolsMode::Native(_))
                             {
+                                if step_request.required_tool.is_some() {
+                                    let error: ChatProviderError =
+                                        Box::new(openplotva_llm::retry::ProviderError::new(
+                                            client.provider_name(),
+                                            FailureReason::ProviderUnavailable,
+                                            "provider cannot call the required tool",
+                                        ));
+                                    return Err(error);
+                                }
                                 step_request.tools = ToolsMode::FinalOnly;
                             }
                             match step_client.run_chat_step(step_request).await {

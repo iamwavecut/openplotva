@@ -23,10 +23,11 @@ use openplotva_core::ToolCall;
 use openplotva_dialog::{
     ChatStepRequest, ChatStepToolCall, DialogInput, DialogToolbox, HistoryMessage,
     SESSION_REACT_TO_MESSAGE_SPEC, SESSION_REACTION_ALLOWED_EMOJI, SESSION_SEND_MESSAGE_SPEC,
-    STEP_CRAWL_URL, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_REACT_TO_MESSAGE, STEP_SEND_MESSAGE,
-    STEP_UNDERSTAND_MEDIA, STEP_WEB_SEARCH, SessionMessage, SessionToolCall, ToolContext,
-    ToolContinuation, ToolResult, ToolStep, ToolsMode, chat_completion_tools_for_specs,
-    dialog_tool_context, dialog_tool_continuation, dispatch_dialog_tool, tool_call_arguments,
+    STEP_CRAWL_URL, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_MAKE_MOVIE, STEP_MAKE_VIDEO,
+    STEP_QUEUE_STATUS, STEP_REACT_TO_MESSAGE, STEP_SEND_MESSAGE, STEP_UNDERSTAND_MEDIA,
+    STEP_WEB_SEARCH, SessionMessage, SessionToolCall, ToolContext, ToolContinuation, ToolResult,
+    ToolStep, ToolsMode, chat_completion_tools_for_specs, dialog_tool_context,
+    dialog_tool_continuation, dispatch_dialog_tool, tool_call_arguments,
     turn::{
         ANTI_LOOP_HINT, QueuedSideEffect, SIDE_EFFECT_KIND_IMAGE, SIDE_EFFECT_KIND_MUSIC,
         SIDE_EFFECT_KIND_VIDEO, SIDE_EFFECT_STATE_QUEUED,
@@ -66,9 +67,9 @@ pub const SESSION_BATCH_STAGE: &str = "session_batch";
 
 /// Shown once a step only repeats calls whose results the model already received.
 const REPEATED_TOOL_HINT: &str = "You repeated a tool call; its result is already above. Tools are closed for the rest of this turn. Answer the user now from the results you have.";
-/// A turn that skips the explicitly requested drawing is replayed at most this many times
+/// A turn that skips the explicitly requested generation is replayed at most this many times
 /// in total: the same model, prompt and request repeat the same outcome.
-const IMAGE_ACTION_MISSING_MAX_ATTEMPTS: i32 = 2;
+const GENERATION_ACTION_MISSING_MAX_ATTEMPTS: i32 = 2;
 /// A duplicate final answer is regenerated only with this much budget left.
 const MIN_REGENERATION_BUDGET: TimeDuration = TimeDuration::seconds(10);
 
@@ -315,27 +316,34 @@ fn session_native_tools(
         .collect()
 }
 
-fn pending_image_tool<'a>(
+fn is_generation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        STEP_DRAW_IMAGE | "draw_api" | STEP_MAKE_MOVIE | STEP_MAKE_VIDEO | STEP_GENERATE_SONG
+    )
+}
+
+fn pending_generation_tool<'a>(
     context: &'a ToolContext,
     calls: &[ToolCall],
     call_offset: usize,
 ) -> Option<&'a str> {
     let tool = context.message_meta.requested_tool.as_str();
-    matches!(tool, "draw_image" | "draw_api")
-        .then_some(tool)
-        .filter(|name| {
-            !calls.iter().skip(call_offset).any(|call| {
-                call.name == *name
-                    && call
-                        .output
-                        .as_ref()
-                        .is_none_or(|output| output["error"]["code"] != "image_caption_required")
-            })
+    is_generation_tool(tool).then_some(tool).filter(|name| {
+        !calls.iter().skip(call_offset).any(|call| {
+            call.name == *name
+                && call.output.as_ref().is_none_or(|output| {
+                    !matches!(
+                        output["error"]["code"].as_str(),
+                        Some("image_caption_required" | "video_caption_required")
+                    )
+                })
         })
+    })
 }
 
-fn replaces_pending_image_request(pending: bool, requested_tool: &str, text: &str) -> bool {
-    if !pending || matches!(requested_tool, "draw_image" | "draw_api") {
+fn replaces_pending_generation_request(pending: bool, requested_tool: &str, text: &str) -> bool {
+    if !pending || is_generation_tool(requested_tool) {
         return true;
     }
     let text = text.trim().to_lowercase();
@@ -344,27 +352,107 @@ fn replaces_pending_image_request(pending: bool, requested_tool: &str, text: &st
         .or_else(|| text.strip_prefix("plotva"))
         .unwrap_or(&text)
         .trim_matches(|c: char| c.is_whitespace() || ",.!?".contains(c));
-    matches!(
-        text,
-        "отмена" | "стоп" | "cancel" | "/cancel" | "/cancel_drawing"
-    ) || [
-        "не рисуй",
-        "не надо рисовать",
-        "не нужно рисовать",
-        "перестань рисовать",
-        "отмени рисунок",
-        "отмени генерацию",
-        "не генерируй",
-        "cancel drawing",
-        "stop drawing",
-        "do not draw",
-        "don't draw",
-    ]
-    .iter()
-    .any(|prefix| {
-        text.strip_prefix(prefix)
-            .is_some_and(|tail| tail.chars().next().is_none_or(|c| !c.is_alphanumeric()))
-    })
+    let mut words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let verb = words.find(|word| !matches!(*word, "а" | "теперь" | "пожалуйста"));
+    let subject = words.next();
+    let asks_for_video = matches!(
+        verb,
+        Some("сделай" | "создай" | "сгенерируй" | "сними" | "зроби" | "створи")
+    ) && matches!(
+        subject,
+        Some(
+            "видео"
+                | "ролик"
+                | "видеоролик"
+                | "клип"
+                | "гифку"
+                | "відео"
+                | "кліп"
+                | "гіфку"
+        )
+    );
+    let asks_to_animate = matches!(verb, Some("оживи" | "анимируй"))
+        && matches!(subject, Some("фото" | "картинку" | "изображение"));
+    asks_for_video
+        || asks_to_animate
+        || matches!(
+            text,
+            "отмена" | "стоп" | "cancel" | "/cancel" | "/cancel_drawing"
+        )
+        || [
+            "не рисуй",
+            "не надо рисовать",
+            "не нужно рисовать",
+            "перестань рисовать",
+            "отмени рисунок",
+            "отмени генерацию",
+            "не генерируй",
+            "cancel drawing",
+            "stop drawing",
+            "do not draw",
+            "don't draw",
+        ]
+        .iter()
+        .any(|prefix| {
+            text.strip_prefix(prefix)
+                .is_some_and(|tail| tail.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        })
+}
+
+fn adopt_generation_request(context: &mut ToolContext, message_id: i32, text: &str, meta: &Value) {
+    let meta = serde_json::from_value::<openplotva_core::ChatMessageMeta>(meta.clone())
+        .unwrap_or_default();
+    context.message_id = message_id;
+    context.message_text = text.to_owned();
+    context.message_meta.requested_tool = meta.requested_tool;
+    context.message_meta.draw_request = meta.draw_request;
+    context.message_meta.admin_command = meta.admin_command;
+    context.message_meta.attachments = meta.attachments;
+}
+
+fn generation_queue_confirmed(calls: &[ToolCall]) -> bool {
+    calls
+        .iter()
+        .rev()
+        .find_map(|call| {
+            let output = call.output.as_ref()?;
+            if output["status"] != openplotva_dialog::TOOL_RESULT_STATUS_OK {
+                return None;
+            }
+            let data = &output["data"];
+            if call.name == STEP_QUEUE_STATUS {
+                return Some(
+                    ["user_pending_jobs", "user_active_jobs"]
+                        .iter()
+                        .any(|key| data[key].as_u64().is_some_and(|count| count > 0)),
+                );
+            }
+            let job = &data["job"];
+            (call.name == "get_job_status"
+                && matches!(
+                    job["kind"].as_str(),
+                    Some("image_gen" | "image_edit" | "music_gen" | "video_gen")
+                ))
+            .then(|| {
+                matches!(
+                    job["status"].as_str(),
+                    Some("pending" | "processing" | "waiting_delivery")
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn media_reply_rejection(text: &str, queue_confirmed: bool) -> Option<&'static str> {
+    if openplotva_dialog::reply_has_residual_leak(text) {
+        return Some(
+            "A tool call appeared in the answer. Use a native call to run the tool. Write the answer as chat text.",
+        );
+    }
+    (!queue_confirmed && openplotva_dialog::reply_shape::announces_queued_generation(text))
+        .then_some("The tools did not confirm a queued generation. Do not say that it is queued or running.")
 }
 
 fn record_rejected_final(agent: &mut openplotva_agent::AgentLoop, text: &str, reason: &str) {
@@ -625,20 +713,24 @@ where
         let previously_observed_message_id = agent.observed_message_id;
         if let Ok(Ok(messages)) = tokio::time::timeout(std::time::Duration::from_secs(2), materializer.observe_dialog_messages(active_params, agent.observed_message_id)).await {
             for mut message in messages {
-                if let Some(id) = message.get("message_id").and_then(Value::as_i64).and_then(|id| i32::try_from(id).ok()) {
+                let message_id = message["message_id"].as_i64().and_then(|id| i32::try_from(id).ok());
+                if let Some(id) = message_id {
                     agent.observed_message_id = agent.observed_message_id.max(id);
                 }
-                message["can_change_task"] = Value::Bool(message.get("user_id").and_then(Value::as_i64) == Some(active_params.user_id));
-                if message["can_change_task"] == true && replaces_pending_image_request(
-                    pending_image_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
-                    message["meta"]["requested_tool"].as_str().unwrap_or_default(),
-                    message["text"].as_str().unwrap_or_default(),
-                ) {
-                    tool_context.message_id = message["message_id"].as_i64().and_then(|id| i32::try_from(id).ok()).unwrap_or(tool_context.message_id);
-                    tool_context.message_meta.requested_tool = message["meta"]["requested_tool"].as_str().unwrap_or_default().to_owned();
-                    tool_context.message_meta.draw_request = message["meta"]["draw_request"].as_str().unwrap_or_default().to_owned();
+                let same_author = message["user_id"].as_i64() == Some(active_params.user_id);
+                message["can_change_task"] = Value::Bool(same_author);
+                let payload = message.get("message").unwrap_or(&message);
+                let text = payload["text"].as_str().unwrap_or_default();
+                if same_author
+                    && let Some(id) = message_id.filter(|id| *id > tool_context.message_id)
+                    && replaces_pending_generation_request(
+                        pending_generation_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
+                        payload["meta"]["requested_tool"].as_str().unwrap_or_default(),
+                        text,
+                    )
+                {
+                    adopt_generation_request(&mut tool_context, id, text, &payload["meta"]);
                     requested_tool_call_offset = recorded_tool_calls.len();
-                    if let Some(text) = message["text"].as_str() { tool_context.message_text = text.to_owned(); }
                 }
                 remember_context_images(&mut tool_context, &message);
                 links.record_tool_result(&ToolResult {status:"ok".into(), data:Some(message.clone()), ..ToolResult::default()});
@@ -654,16 +746,14 @@ where
                     extend_context_images(&mut tool_context, params.message_id, meta.attachments);
                 }
                 if params.message_id > previously_observed_message_id && params.message_id >= tool_context.message_id && params.user_id == active_params.user_id
-                    && replaces_pending_image_request(
-                        pending_image_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
+                    && replaces_pending_generation_request(
+                        pending_generation_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
                         params.meta["requested_tool"].as_str().unwrap_or_default(),
                         &params.message_text,
                     ) {
-                    tool_context.message_id = params.message_id;
-                    tool_context.message_meta.requested_tool = params.meta["requested_tool"].as_str().unwrap_or_default().to_owned();
-                    tool_context.message_meta.draw_request = params.meta["draw_request"].as_str().unwrap_or_default().to_owned();
+                    let text = if params.original_text.trim().is_empty() { &params.message_text } else { &params.original_text };
+                    adopt_generation_request(&mut tool_context, params.message_id, text, &params.meta);
                     requested_tool_call_offset = recorded_tool_calls.len();
-                    tool_context.message_text = if params.original_text.trim().is_empty() { params.message_text.clone() } else { params.original_text.clone() };
                 }
                 if params.message_id <= agent.observed_message_id { continue; }
                 agent.observed_message_id = params.message_id;
@@ -706,6 +796,8 @@ where
             ToolsMode::Native((*native_tools).clone())
         };
 
+        let pending_tool = pending_generation_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset);
+        let required_tool = pending_tool.filter(|name| cfg.toolbox.offers_tool(name));
         let mut input = (*base_input).clone();
         input.message.meta.requested_tool = tool_context.message_meta.requested_tool.clone();
         let mut add_hint = |hint: &str| {
@@ -718,6 +810,9 @@ where
         if repeated_tool_call { add_hint(REPEATED_TOOL_HINT); }
         if !web_source_urls.is_empty() { add_hint(SEARCH_CITATION_HINT.trim()); }
         if search_citation_repairs > 0 { add_hint(SEARCH_CITATION_REPAIR_HINT); }
+        if let Some(tool) = pending_tool && required_tool.is_none() {
+            add_hint(&format!("{tool} is unavailable. Tell the user. Do not start a different generation."));
+        }
         if force_final { add_hint("Tool budget is exhausted or the deadline is near. Finish with the available evidence. State any unfinished work briefly."); }
         let provider_deadline = Instant::now()
             + std::time::Duration::try_from(budget.remaining(round_now)).unwrap_or_default();
@@ -730,7 +825,7 @@ where
                 Some(provider_deadline),
                 step_provider.run_chat_step(ChatStepRequest {
                     input,
-                    required_tool: pending_image_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).map(str::to_owned),
+                    required_tool: if matches!(tools, ToolsMode::Native(_)) { required_tool.map(str::to_owned) } else { None },
                     preferred_target: agent.preferred_target.clone(),
                     transcript: agent.transcript.clone(),
                     tools,
@@ -843,11 +938,28 @@ where
             // stands on its own.
             let raw_answer = step.text.clone();
             let sanitized = links.prepare_response(&raw_answer);
-            let image_action_missing = !base_input.disable_tools
-                && pending_image_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some();
-            if sanitized.trim().is_empty() || (image_action_missing
-                && (force_final || regenerations >= ctx.max_regenerations.max(0)
-                    || budget.remaining(failure_now) < MIN_REGENERATION_BUDGET)) {
+            let missing_tool = required_tool.filter(|_| !base_input.disable_tools);
+            let queue_confirmed = !side_effect_tickets.is_empty() || generation_queue_confirmed(&recorded_tool_calls);
+            let rejected_reply = if sanitized.trim().is_empty() {
+                None
+            } else {
+                media_reply_rejection(&raw_answer, queue_confirmed)
+            };
+            if !sanitized.trim().is_empty()
+                && let Some(reason) = missing_tool.map(|tool| {
+                format!("The user explicitly requested {tool}, but it was not called. Call that tool with the user's request.")
+            }).or_else(|| rejected_reply.map(str::to_owned))
+                && !force_final
+                && iteration < max_iterations
+                && regenerations < ctx.max_regenerations.max(0)
+                && budget.remaining(failure_now) >= MIN_REGENERATION_BUDGET
+            {
+                regenerations += 1;
+                report.regenerations = regenerations;
+                record_rejected_final(&mut agent, &sanitized, &reason);
+                return next_step!();
+            }
+            if sanitized.trim().is_empty() || missing_tool.is_some() || rejected_reply.is_some() {
                 if !side_effect_tickets.is_empty() {
                     // Silent side-effect finish (should have terminated at
                     // the tool batch already; kept as a safety net).
@@ -866,11 +978,13 @@ where
                         disposition: JobDisposition::Fail(error),
                     });
                 }
-                let (codes, error) = if image_action_missing {
+                let (codes, error) = if missing_tool.is_some() {
                     (
                         SANITIZED_EMPTY_RETRY_CODES,
-                        "dialog provider did not execute the explicitly requested image tool",
+                        "dialog provider did not execute the explicitly requested generation tool",
                     )
+                } else if let Some(reason) = rejected_reply {
+                    (SANITIZED_EMPTY_RETRY_CODES, reason)
                 } else if raw_answer.trim().is_empty() {
                     (
                         PROVIDER_EMPTY_RETRY_CODES,
@@ -894,8 +1008,8 @@ where
                         reason: openplotva_llm::retry::FailureReason::ModelOutputRejected,
                         codes,
                         error,
-                        max_attempts: if image_action_missing {
-                            ctx.max_llm_job_attempts.clamp(1, IMAGE_ACTION_MISSING_MAX_ATTEMPTS)
+                        max_attempts: if missing_tool.is_some() {
+                            ctx.max_llm_job_attempts.clamp(1, GENERATION_ACTION_MISSING_MAX_ATTEMPTS)
                         } else {
                             ctx.max_llm_job_attempts.max(1)
                         },
@@ -906,18 +1020,6 @@ where
                     report,
                 )
                 .await);
-            }
-
-            if !base_input.disable_tools && !force_final
-                && let Some(tool) = pending_image_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset)
-                && regenerations < ctx.max_regenerations.max(0)
-                && budget.remaining(failure_now) >= MIN_REGENERATION_BUDGET
-            {
-                let reason = format!("The user explicitly requested {tool}, but it was not called. Execute the image tool with the user's request; do not replace the action with text.");
-                regenerations += 1;
-                report.regenerations = regenerations;
-                record_rejected_final(&mut agent, &sanitized, &reason);
-                return next_step!();
             }
 
             if !web_source_urls.is_empty() && !answer_cites_web_source(&sanitized, &web_source_urls)
@@ -1398,6 +1500,10 @@ where
                         songs_scheduled: &mut songs_scheduled,
                         reacted_message_ids: &mut reacted_message_ids,
                         budget_extension_granted: &mut budget_extension_granted,
+                        generation_queue_confirmed: call.step.step == STEP_SEND_MESSAGE
+                            && (!batch_side_effects.is_empty()
+                                || !side_effect_tickets.is_empty()
+                                || generation_queue_confirmed(&recorded_tool_calls)),
                         processing_started,
                         now: ctx.now,
                     },
@@ -2030,6 +2136,7 @@ struct SessionToolExecution<'a, 'b> {
     songs_scheduled: &'a mut i32,
     reacted_message_ids: &'a mut BTreeSet<i64>,
     budget_extension_granted: &'a mut bool,
+    generation_queue_confirmed: bool,
     processing_started: tokio::time::Instant,
     now: OffsetDateTime,
 }
@@ -2045,6 +2152,13 @@ where
     Queue: DialogJobWorkerQueue + Sync + ?Sized,
 {
     let step = &exec.call.step;
+    let requested = exec.meta.message_meta.requested_tool.as_str();
+    if is_generation_tool(requested) && is_generation_tool(&step.step) && requested != step.step {
+        return ToolResult::failed(
+            "generation_tool_mismatch",
+            format!("The user requested {requested}. Use that generation tool."),
+        );
+    }
     let mut tool_meta = exec.meta.clone();
     tool_meta.invocation_id = Some(exec.invocation_id.clone());
     tool_meta.message_meta.agent_gift = false;
@@ -2096,6 +2210,10 @@ where
             }
         }
         STEP_SEND_MESSAGE => {
+            if let Some(reason) = media_reply_rejection(&step.text, exec.generation_queue_confirmed)
+            {
+                return ToolResult::failed("unconfirmed_response", reason);
+            }
             let mut target = exec.params.clone();
             target.meta["agent_final_reply"] = Value::Bool(false);
             if step.target_message_id != 0 {
@@ -2755,6 +2873,23 @@ mod tests {
     use openplotva_dialog::{ToolboxFuture, VisionRequest};
 
     use super::*;
+
+    #[test]
+    fn media_routing_queue_status_confirms_only_the_requesters_work() {
+        let queue_status = |pending| ToolCall {
+            name: STEP_QUEUE_STATUS.to_owned(),
+            output: Some(serde_json::json!({
+                "status": "ok",
+                "data": {"vip_queue_depth": 7, "user_pending_jobs": pending}
+            })),
+            ..Default::default()
+        };
+        assert!(generation_queue_confirmed(&[queue_status(1)]));
+        assert!(!generation_queue_confirmed(&[
+            queue_status(1),
+            queue_status(0)
+        ]));
+    }
 
     #[derive(Default)]
     struct BudgetProbe {

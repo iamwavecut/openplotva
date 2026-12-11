@@ -146,6 +146,66 @@ pub fn announces_generation(reply: &str) -> bool {
     })
 }
 
+/// Whether the reply claims that a generation was queued or is running.
+#[must_use]
+pub fn announces_queued_generation(reply: &str) -> bool {
+    let visible = normalize(&strip_tags(reply));
+    split_sentences(&visible).iter().any(|sentence| {
+        if sentence
+            .trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '?' | '!' | '.' | '…'))
+            .ends_with('?')
+        {
+            return false;
+        }
+        let tokens: Vec<&str> = words(sentence).map(|word| word.text).collect();
+        if tokens
+            .iter()
+            .any(|token| matches!(*token, "если" | "когда" | "ли"))
+        {
+            return false;
+        }
+        let media = tokens.iter().any(|word| {
+            matches!(
+                *word,
+                "видео"
+                    | "ролик"
+                    | "гифка"
+                    | "клип"
+                    | "картинка"
+                    | "изображение"
+                    | "рисунок"
+                    | "песня"
+                    | "трек"
+                    | "генерация"
+            )
+        });
+        let queued = tokens.windows(2).enumerate().any(|(index, pair)| {
+            matches!(pair, ["в", "очереди" | "очередь" | "работе" | "работу"])
+                && !tokens[..index].contains(&"не")
+                && !tokens[index.saturating_sub(3)..index]
+                    .iter()
+                    .any(|token| matches!(*token, "будет" | "будут"))
+        });
+        let enqueued = tokens.iter().any(|word| {
+            matches!(
+                *word,
+                "поставила"
+                    | "поставил"
+                    | "закинула"
+                    | "закинул"
+                    | "добавила"
+                    | "добавил"
+            )
+        });
+        (queued && (media || enqueued || tokens.as_slice() == ["уже", "в", "очереди"]))
+            || (media
+                && tokens.iter().enumerate().any(|(index, word)| {
+                    matches!(*word, "готовится" | "генерируется" | "рендерится")
+                        && !tokens[index.saturating_sub(2)..index].contains(&"не")
+                }))
+    })
+}
+
 /// Words after leading interjections, with vocative names («Катя, …») dropped anywhere.
 fn significant_words(text: &str) -> impl Iterator<Item = String> + '_ {
     let mut leading = true;
@@ -418,5 +478,25 @@ mod tests {
         assert!(!announces_generation("Я такое не рисую, это за гранью."));
         assert!(!announces_generation("Картинка уже в чате, смотри выше."));
         assert!(!announces_generation("Запущу генерацию?"));
+    }
+
+    #[test]
+    fn queue_claims_exclude_questions_and_refusals() {
+        for reply in [
+            "Окей, ролик уже в очереди.",
+            "Поставила в очередь, не жадничай.",
+            "<b>Видео уже готовится.</b>",
+        ] {
+            assert!(announces_queued_generation(reply), "{reply}");
+        }
+        for reply in [
+            "Ролик в очереди? 🎬",
+            "Ролик ещё не поставлен в очередь.",
+            "Не удалось поставить твой новый ролик в очередь.",
+            "В очереди видеокарта и чайник.",
+            "Если ролик в очереди, немного подождём.",
+        ] {
+            assert!(!announces_queued_generation(reply), "{reply}");
+        }
     }
 }
