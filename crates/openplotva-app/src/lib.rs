@@ -53,6 +53,7 @@ mod memory_workers;
 pub mod message_gate;
 pub mod model_routing;
 pub mod music_jobs;
+pub mod notice_rewrite;
 pub mod openrouter_free_pool;
 pub mod payments;
 pub mod permissions;
@@ -2070,6 +2071,15 @@ async fn start_runtime_workers(
         ));
         tracing::warn!(%error, "failed to backfill independent memory routing cascades");
     }
+    if let Err(error) =
+        model_routing::backfill_notice_rewrite_route(&service_clients.postgres).await
+    {
+        routing_event_reporter.record(runtime_routing::routing_backfill_failed_event(
+            "backfill_notice_rewrite_route",
+            &error.to_string(),
+        ));
+        tracing::warn!(%error, "failed to backfill the notice rewrite route");
+    }
     match openrouter_free_pool::load_pool_config(&service_clients.postgres).await {
         Ok(pool_config) if pool_config.refresh_on_startup => {
             let http = reqwest::Client::new();
@@ -3661,13 +3671,21 @@ async fn start_runtime_workers(
                     ),
                 ),
             ));
+    let notice_rewriter: Arc<dyn notice_rewrite::NoticeRewriter> =
+        Arc::new(notice_rewrite::RoutedNoticeRewriter::new(
+            attempt_walker.clone(),
+            config,
+            PostgresChatSettingsStore::new(service_clients.postgres.clone()),
+            bot_identity.first_name.clone(),
+        ));
     let dialog_tool_adapter = Arc::new(
         dialog_tool_adapter
             .with_generation_reactions(Arc::clone(&generation_reactions))
             .with_draw_queue_notice_sender(Arc::new(
                 dialog_messages::DrawQueueNoticeDispatcherSender::new(Arc::clone(
                     &dispatcher_queue,
-                )),
+                ))
+                .with_rewriter(Arc::clone(&notice_rewriter)),
             )),
     );
     {
@@ -3901,7 +3919,8 @@ async fn start_runtime_workers(
     .with_image_scheduler(dialog_tool_adapter.clone())
     .with_song_scheduler(dialog_tool_adapter.clone())
     .with_image_fallback_notice_sender(Arc::new(
-        dialog_messages::DrawQueueNoticeDispatcherSender::new(Arc::clone(&dispatcher_queue)),
+        dialog_messages::DrawQueueNoticeDispatcherSender::new(Arc::clone(&dispatcher_queue))
+            .with_rewriter(Arc::clone(&notice_rewriter)),
     ))
     .with_vision_describer(Arc::clone(&dialog_tool_media));
     if config.video.enabled {

@@ -695,6 +695,7 @@ impl<Generator, Sender> DirectDrawApiRuntimeEffects<Generator, Sender> {
 pub struct DrawQueueNoticeDispatcherSender {
     queue: Arc<DispatcherQueue>,
     next_virtual_id: VirtualIdFactory,
+    rewriter: Option<Arc<dyn crate::notice_rewrite::NoticeRewriter>>,
 }
 
 impl DrawQueueNoticeDispatcherSender {
@@ -703,7 +704,35 @@ impl DrawQueueNoticeDispatcherSender {
         Self {
             queue,
             next_virtual_id: monotonic_virtual_id_factory("draw-queue-notice-vmsg"),
+            rewriter: None,
         }
+    }
+
+    /// Reword notices in the chat's voice; the fixed text stays the fallback.
+    #[must_use]
+    pub fn with_rewriter(
+        mut self,
+        rewriter: Arc<dyn crate::notice_rewrite::NoticeRewriter>,
+    ) -> Self {
+        self.rewriter = Some(rewriter);
+        self
+    }
+
+    /// The reworded notice as Telegram HTML, or the fixed text in its own render mode.
+    async fn notice_text(
+        &self,
+        chat_id: i64,
+        request_text: &str,
+        notice: &crate::notice_rewrite::ServiceNotice,
+        fixed_text: String,
+        fixed_render_as: String,
+    ) -> (String, String) {
+        if let Some(rewriter) = self.rewriter.as_deref()
+            && let Some(text) = rewriter.rewrite(chat_id, request_text, notice).await
+        {
+            return (text, TELEGRAM_PARSE_MODE_HTML.to_owned());
+        }
+        (fixed_text, fixed_render_as)
     }
 }
 
@@ -728,13 +757,22 @@ impl crate::dialog_tools::DrawQueueNoticeSender for DrawQueueNoticeDispatcherSen
                 id: chat_id,
                 is_forum: is_topic_message,
             };
+            let (text, render_as) = self
+                .notice_text(
+                    chat_id,
+                    &notice.request_text,
+                    &notice.notice,
+                    notice.text,
+                    notice.render_as,
+                )
+                .await;
             let request = TextMessageRequest {
                 chat: Some(chat),
                 message_thread_id,
                 disable_notification: false,
                 allow_sending_without_reply: Some(true),
-                text: notice.text,
-                render_as: notice.render_as,
+                text,
+                render_as,
                 reply_markup: None,
             };
             let reply_to = ReplyMessageRef {
@@ -777,13 +815,22 @@ impl crate::dialog_tools::ImageFallbackNoticeSender for DrawQueueNoticeDispatche
                 id: request.chat_id,
                 is_forum: request.thread_id.is_some(),
             };
+            let (text, render_as) = self
+                .notice_text(
+                    request.chat_id,
+                    &request.message_text,
+                    &crate::notice_rewrite::ServiceNotice::VipEditFallback,
+                    crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE.to_owned(),
+                    String::new(),
+                )
+                .await;
             let message = TextMessageRequest {
                 chat: Some(chat),
                 message_thread_id,
                 disable_notification: false,
                 allow_sending_without_reply: Some(true),
-                text: crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE.to_owned(),
-                render_as: String::new(),
+                text,
+                render_as,
                 reply_markup: None,
             };
             let reply_to = ReplyMessageRef {
@@ -7537,6 +7584,11 @@ mod tests {
                 text: "Заказ записан в очередь".to_owned(),
                 render_as: TELEGRAM_PARSE_MODE_HTML.to_owned(),
                 delete_after: Duration::from_secs(300),
+                notice: crate::notice_rewrite::ServiceNotice::DrawQueue {
+                    ahead: 10,
+                    estimated_wait: "8 мин.".to_owned(),
+                },
+                request_text: "нарисуй замок".to_owned(),
             },
         )
         .await;
@@ -7548,6 +7600,102 @@ mod tests {
         assert_eq!(item.chat_id, -100);
         assert!(item.virtual_id.starts_with("draw-queue-notice-vmsg-"));
         assert_eq!(item.ephemeral_delete_after, Some(Duration::from_secs(300)));
+    }
+
+    struct NoticeRewriterStub {
+        written: Option<&'static str>,
+        seen: Mutex<Vec<(i64, String, crate::notice_rewrite::ServiceNotice)>>,
+    }
+
+    impl crate::notice_rewrite::NoticeRewriter for NoticeRewriterStub {
+        fn rewrite<'a>(
+            &'a self,
+            chat_id: i64,
+            request_text: &'a str,
+            notice: &'a crate::notice_rewrite::ServiceNotice,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+            lock(&self.seen).push((chat_id, request_text.to_owned(), notice.clone()));
+            Box::pin(async move { self.written.and_then(|written| notice.render(written)) })
+        }
+    }
+
+    fn sent_notice(queue: &DispatcherQueue) -> serde_json::Value {
+        let item = queue.dequeue_immediate().expect("outbound item");
+        let Some(TelegramOutboundMethod::SendMessage(method)) = item.into_method() else {
+            panic!("expected text message");
+        };
+        serde_json::to_value(method).expect("payload")
+    }
+
+    #[tokio::test]
+    async fn notice_dispatcher_sends_the_reworded_notice_or_the_fixed_text() {
+        let queue = Arc::new(DispatcherQueue::new(DispatcherConfig::default()));
+        let rewriter = Arc::new(NoticeRewriterStub {
+            written: Some("Мур, впереди {ahead}, ждать {wait}. [Лапу сюда]."),
+            seen: Mutex::new(Vec::new()),
+        });
+        let sender = DrawQueueNoticeDispatcherSender::new(Arc::clone(&queue))
+            .with_rewriter(Arc::clone(&rewriter) as _);
+        let queue_notice = crate::dialog_tools::DrawQueueNotice {
+            chat_id: -100,
+            thread_id: None,
+            reply_to_message_id: 78,
+            text: "fixed edit notice".to_owned(),
+            render_as: String::new(),
+            delete_after: Duration::from_secs(60),
+            notice: crate::notice_rewrite::ServiceNotice::DrawQueue {
+                ahead: 10,
+                estimated_wait: "8 мин.".to_owned(),
+            },
+            request_text: "нарисуй замок".to_owned(),
+        };
+        crate::dialog_tools::DrawQueueNoticeSender::send_draw_queue_notice(
+            &sender,
+            queue_notice.clone(),
+        )
+        .await;
+        let payload = sent_notice(&queue);
+        assert_eq!(
+            payload["text"],
+            "Мур, впереди <u>10</u>, ждать <u>8 мин.</u>. <a href=\"https://t.me/PlotvoBot?start=vip\">Лапу сюда</a>."
+        );
+        assert_eq!(payload["parse_mode"], TELEGRAM_PARSE_MODE_HTML);
+        assert_eq!(
+            lock(&rewriter.seen)[0],
+            (
+                -100,
+                "нарисуй замок".to_owned(),
+                queue_notice.notice.clone()
+            )
+        );
+
+        // The VIP fallback notice has no placeholders, so this text loses the VIP
+        // condition and the fixed explanation goes out.
+        crate::dialog_tools::ImageFallbackNoticeSender::send_image_fallback_notice(
+            &sender,
+            &crate::dialog_tools::DrawImageScheduleRequest {
+                chat_id: -100,
+                message_id: 79,
+                message_text: "сделай её ночной".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("notice queued");
+        let payload = sent_notice(&queue);
+        assert_eq!(
+            payload["text"],
+            crate::dialog_tools::IMAGE_EDIT_FALLBACK_NOTICE
+        );
+        assert!(payload.get("parse_mode").is_none());
+        assert_eq!(
+            lock(&rewriter.seen)[1],
+            (
+                -100,
+                "сделай её ночной".to_owned(),
+                crate::notice_rewrite::ServiceNotice::VipEditFallback
+            )
+        );
     }
 
     type ImageTelegramSenderCapture = TelegramMethodCapture;
