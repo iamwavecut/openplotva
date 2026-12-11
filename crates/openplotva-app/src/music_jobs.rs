@@ -204,6 +204,8 @@ pub struct GeneratedSongAudio {
     pub seed: Option<i64>,
     /// Audio length reported by the provider, in seconds.
     pub duration_seconds: Option<f64>,
+    /// Model that rendered the audio, as the provider reports it; empty when unknown.
+    pub model: String,
 }
 
 /// Material and audio for one variant, before transport preparation.
@@ -713,6 +715,7 @@ impl MusicGenerator for AceStepMusicGenerator {
                     file_name: result.file_name,
                     seed: result.seed,
                     duration_seconds: result.duration_seconds,
+                    model: result.model,
                 });
             }
 
@@ -736,6 +739,7 @@ impl MusicGenerator for AceStepMusicGenerator {
                 file_name: audio.file_name,
                 seed: None,
                 duration_seconds: None,
+                model: String::new(),
             })
         })
     }
@@ -1088,8 +1092,10 @@ where
                 )
                 .await
                 .map_err(|error| MusicJobError::from(error.to_string()))?;
-            let footer_html =
-                build_song_footer_html(&plan.song.user_full_name, true, random_support_phrase());
+            let footer_html = with_model_attribution(
+                build_song_footer_html(&plan.song.user_full_name, true, random_support_phrase()),
+                &plan.generated.model,
+            );
             let html = crate::rich::compose_song_message(&crate::rich::SongMessage {
                 title: &title,
                 styles: &plan.material.raw_style,
@@ -1757,6 +1763,20 @@ pub fn build_song_footer_html(author: &str, is_vip: bool, support_text: &str) ->
     )
 }
 
+/// ACE Music v1 Flash's license asks for an "ACE Music" link to acemusic.ai where its songs
+/// are played.
+const ACE_MUSIC_ATTRIBUTION_HTML: &str = "<a href=\"https://acemusic.ai\">ACE Music</a>";
+
+/// Appends the attribution the rendering model's license requires to a song footer.
+#[must_use]
+pub fn with_model_attribution(footer_html: String, model: &str) -> String {
+    if model.to_ascii_lowercase().contains("ace-music") {
+        format!("{footer_html} · {ACE_MUSIC_ATTRIBUTION_HTML}")
+    } else {
+        footer_html
+    }
+}
+
 fn song_audio_mime(extension: &str) -> &'static str {
     if extension.eq_ignore_ascii_case("ogg") {
         "audio/ogg"
@@ -2161,6 +2181,23 @@ mod tests {
     }
 
     #[test]
+    fn ace_music_songs_carry_the_license_attribution_link() {
+        let footer = "за авторством <i>Alice</i>".to_owned();
+        assert_eq!(
+            super::with_model_attribution(
+                footer.clone(),
+                "WaveCut/ACE-Music-V1-Flash-OrbitQuant-W4A8"
+            ),
+            "за авторством <i>Alice</i> · <a href=\"https://acemusic.ai\">ACE Music</a>"
+        );
+        assert_eq!(
+            super::with_model_attribution(footer.clone(), "acemusic/acestep-v1.5-turbo"),
+            footer
+        );
+        assert_eq!(super::with_model_attribution(footer.clone(), ""), footer);
+    }
+
+    #[test]
     fn song_caption_matches_go_shape_with_injected_support() {
         let caption = build_song_caption_with_support(
             "night <city>",
@@ -2282,6 +2319,7 @@ mod tests {
             file_name: "song.mp3".to_owned(),
             seed: Some(4242),
             duration_seconds: Some(180.5),
+            model: String::new(),
         }));
         let effects = EffectsStub::allowed();
         let mut meta = json!({});

@@ -444,6 +444,8 @@ pub struct CompletionResult {
     pub seed: Option<i64>,
     /// Audio length reported by the farm, in seconds.
     pub duration_seconds: Option<f64>,
+    /// Model that rendered the song, as the farm reports it; empty when not reported.
+    pub model: String,
 }
 
 /// Native release-task request.
@@ -1245,22 +1247,22 @@ pub struct CanonicalLyrics {
 }
 
 /// Canonicalize section markers, drop stage directions and placeholder lines,
-/// and lay the lyrics out one section per block.
+/// and lay the lyrics out one section per block. An arrangement note after a
+/// dash stays on its marker (`[Chorus - Full Band, Stacked Harmonies]`), and a
+/// section without lines stays as an instrumental passage; lyrics without any
+/// sung line come out empty.
 #[must_use]
 pub fn canonicalize_song_lyrics(raw: &str) -> CanonicalLyrics {
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
+    let mut sections: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
     for raw_line in raw.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(marker) = section_marker(line) {
-            if let Some(name) = canonical_section_name(marker) {
-                if let Some(section) = current.take().filter(|(_, lines)| !lines.is_empty()) {
-                    sections.push(section);
-                }
-                current = Some((name, Vec::new()));
+            let (head, note) = split_section_marker(marker);
+            if let Some(name) = canonical_section_name(head) {
+                sections.push((name, section_note(note), Vec::new()));
             }
             continue;
         }
@@ -1271,24 +1273,32 @@ pub fn canonicalize_song_lyrics(raw: &str) -> CanonicalLyrics {
         if line.is_empty() {
             continue;
         }
-        match current.as_mut() {
-            Some((_, lines)) => lines.push(line),
-            None => current = Some(("Verse".to_owned(), vec![line])),
+        match sections.last_mut() {
+            Some((_, _, lines)) => lines.push(line),
+            None => sections.push(("Verse".to_owned(), None, vec![line])),
         }
     }
-    if let Some(section) = current.filter(|(_, lines)| !lines.is_empty()) {
-        sections.push(section);
+    let line_count = sections.iter().map(|(_, _, lines)| lines.len()).sum();
+    if line_count == 0 {
+        return CanonicalLyrics::default();
     }
-    let line_count = sections.iter().map(|(_, lines)| lines.len()).sum();
-    let has_chorus = sections.iter().any(|(name, _)| name == "Chorus");
+    let sung = sections.iter().filter(|(_, _, lines)| !lines.is_empty());
+    let has_chorus = sung.clone().any(|(name, _, _)| name == "Chorus");
     let text = sections
         .iter()
-        .map(|(name, lines)| format!("[{name}]\n{}", lines.join("\n")))
+        .map(|(name, note, lines)| {
+            let label = section_label(name, note.as_deref());
+            if lines.is_empty() {
+                label
+            } else {
+                format!("{label}\n{}", lines.join("\n"))
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
     CanonicalLyrics {
         text,
-        sections: sections.len(),
+        sections: sung.count(),
         line_count,
         has_chorus,
     }
@@ -1297,6 +1307,32 @@ pub fn canonicalize_song_lyrics(raw: &str) -> CanonicalLyrics {
 fn section_marker(line: &str) -> Option<&str> {
     let inner = line.strip_prefix('[')?.strip_suffix(']')?;
     (!inner.contains('[') && !inner.contains(']')).then_some(inner)
+}
+
+/// Splits `Verse 1 - Whispered, Piano Only` into the section name and its
+/// arrangement note. A bare hyphen is part of a name (`Pre-Chorus`).
+fn split_section_marker(marker: &str) -> (&str, &str) {
+    [" - ", " – ", " — "]
+        .iter()
+        .find_map(|separator| marker.split_once(separator))
+        .map_or((marker.trim(), ""), |(head, note)| {
+            (head.trim(), note.trim())
+        })
+}
+
+/// Longer notes are prose, not an arrangement cue, and are left out.
+const SONG_SECTION_NOTE_MAX_CHARS: usize = 80;
+
+fn section_note(note: &str) -> Option<String> {
+    let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!note.is_empty() && note.chars().count() <= SONG_SECTION_NOTE_MAX_CHARS).then_some(note)
+}
+
+fn section_label(name: &str, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("[{name} - {note}]"),
+        None => format!("[{name}]"),
+    }
 }
 
 fn canonical_section_name(marker: &str) -> Option<String> {
@@ -1564,6 +1600,13 @@ fn parse_completion_response(
         duration_seconds: value
             .pointer("/usage/duration_seconds")
             .and_then(Value::as_f64),
+        model: value
+            .pointer("/usage/model")
+            .or_else(|| value.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned(),
     })
 }
 
@@ -2275,6 +2318,24 @@ mod tests {
         assert_eq!(result.audio_data, b"ABC");
         assert_eq!(result.file_name, "song.mp3");
         assert_eq!(result.content, "ok");
+        assert_eq!(result.model, "");
+        Ok(())
+    }
+
+    #[test]
+    fn completion_response_reports_the_rendering_model() -> Result<(), Box<dyn std::error::Error>> {
+        let audio = r#""choices":[{"message":{"audio":[{"audio_url":{"url":"data:audio/mpeg;base64,QUJD"}}]}}]"#;
+        let from_usage = parse_completion_response(
+            format!(r#"{{"model":"requested",{audio},"usage":{{"model":"ACE-Music/ACE-Music-V1-Flash"}}}}"#)
+                .as_bytes(),
+            "mp3",
+        )?;
+        assert_eq!(from_usage.model, "ACE-Music/ACE-Music-V1-Flash");
+        let from_top_level = parse_completion_response(
+            format!(r#"{{"model":"requested",{audio}}}"#).as_bytes(),
+            "mp3",
+        )?;
+        assert_eq!(from_top_level.model, "requested");
         Ok(())
     }
 
@@ -2930,7 +2991,7 @@ mod tests {
         );
         assert_eq!(
             canonical.text,
-            "[Verse 1]\nпервая строка\nвторая строка\n\n[Chorus]\nхук раз\nхук два\n\n[Outro]\nпоследняя строка"
+            "[Intro]\n\n[Verse 1]\nпервая строка\nвторая строка\n\n[Chorus]\nхук раз\nхук два\n\n[Outro]\nпоследняя строка"
         );
         assert_eq!(canonical.sections, 3);
         assert_eq!(canonical.line_count, 5);
@@ -2940,6 +3001,28 @@ mod tests {
         assert_eq!(orphan.text, "[Verse]\nno markers here\nsecond line");
         assert!(!orphan.has_chorus);
         assert_eq!(canonicalize_song_lyrics("").line_count, 0);
+    }
+
+    #[test]
+    fn lyrics_canonicalization_keeps_arrangement_notes_and_passages() {
+        let canonical = canonicalize_song_lyrics(
+            "[Intro - Soft Piano]\n[Verse 1 - Whispered Female Vocal, Piano Only]\nline\n[Pre-Chorus]\nup\n[Chorus – Full Band]\nhook\n[Bridge - 808 bass   drop]\n[Verse 2 - 808 bass]\nmore",
+        );
+        assert_eq!(
+            canonical.text,
+            "[Intro - Soft Piano]\n\n[Verse 1 - Whispered Female Vocal, Piano Only]\nline\n\n\
+             [Pre-Chorus]\nup\n\n[Chorus - Full Band]\nhook\n\n[Bridge - 808 bass drop]\n\n\
+             [Verse 2 - 808 bass]\nmore"
+        );
+        assert_eq!(canonical.sections, 4);
+        assert!(canonical.has_chorus);
+
+        let long_note = format!("[Chorus - {}]\nhook", "word ".repeat(30));
+        assert_eq!(canonicalize_song_lyrics(&long_note).text, "[Chorus]\nhook");
+        assert_eq!(
+            canonicalize_song_lyrics("[Intro - Piano]\n[Outro]"),
+            super::CanonicalLyrics::default()
+        );
     }
 
     #[test]
