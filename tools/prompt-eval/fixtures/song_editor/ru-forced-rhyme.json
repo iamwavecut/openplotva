@@ -1,0 +1,29 @@
+{
+  "flow": "song_editor",
+  "id": "song_editor/ru-forced-rhyme",
+  "prompt": "music/song_editor",
+  "schema": "song_editor",
+  "tool_name": "song_editor",
+  "request": {
+    "temperature": 0.15,
+    "max_tokens": 3072
+  },
+  "vars": {
+    "request": "Лёгкая песня про пса, который будит дом перед прогулкой",
+    "topic": "Утренняя прогулка",
+    "title": "Будильник на ножках",
+    "genre": "pop",
+    "language": "ru",
+    "lyrics": "[Chorus]\nСтарый пёс — будильник на ножках,\nСнова утро, и не ждёт он ложка.\nХвост стучит: «Пойдём гулять скорей!»\nБудит всех, и нет его смешней.",
+    "syllables": "9,10,9,9"
+  },
+  "checks": [
+    "strict_json",
+    "schema",
+    "equals:language_ok=True",
+    "equals:verse_ok=True",
+    "verbatim:Снова утро, и не ждёт он ложка.",
+    "no_phrases:ложк;ложек@edits[].replacement",
+    "min_items:edits:1"
+  ]
+}

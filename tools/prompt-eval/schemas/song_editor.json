@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "properties": {
+    "audit": { "type": "string" },
+    "edits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "original": { "type": "string" },
+          "replacement": { "type": "string" }
+        },
+        "required": ["original", "replacement"]
+      }
+    },
+    "language_ok": { "type": "boolean" },
+    "verse_ok": { "type": "boolean" }
+  },
+  "required": ["audit", "edits", "language_ok", "verse_ok"]
+}
