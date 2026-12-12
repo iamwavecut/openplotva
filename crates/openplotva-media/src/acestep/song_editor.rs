@@ -164,7 +164,9 @@ pub fn apply(
             || lyrics_copied_from_request(line, &request.request_text)
             || replacement.is_empty()
             || replacement.contains(['\n', '\r', '[', ']'])
-            || edits.insert(line, replacement).is_some()
+            || edits
+                .insert(line, replacement)
+                .is_some_and(|prior| prior != replacement)
         {
             return Err(reject("invalid or protected line"));
         }
@@ -230,7 +232,9 @@ mod tests {
         assert_eq!(turns[0].role, "system");
         assert_eq!(turns[1].role, "user");
         assert!(turns[1].content.contains("7,7,7,7 / 7,7,7,7"));
-        let edited = apply(draft(), &request, review(LINE, FIX))?;
+        let mut repeated = review(LINE, FIX);
+        repeated.edits.extend(review(LINE, FIX).edits);
+        let edited = apply(draft(), &request, repeated)?;
         assert_eq!(edited.lyrics, draft().lyrics.replace(LINE, FIX));
         assert_eq!(edited.brief["lyrics"], edited.lyrics);
         assert_eq!(edited.brief["genre"], "pop");

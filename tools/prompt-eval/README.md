@@ -44,7 +44,7 @@ fixtures (for example exported production requests) and is never committed.
 | `json` | the output parses as JSON after fence stripping or brace salvage |
 | `strict_json` | the output is bare JSON |
 | `schema` | the parsed output satisfies the fixture schema (type, required, properties, items, enum, min/maxItems, additionalProperties) |
-| `song_edit` | the edits use unique source lines and produce the exact reference in `expected_lyrics`, including line breaks and protected text |
+| `song_edit` | the edits agree on each source line and produce the exact reference in `expected_lyrics`, including line breaks and protected text |
 | `lang:<ru\|uk\|be\|en>[:<path>]` | ≥ 90 % of letters at the path (or the whole output) are in the language's script. The lyrics check excludes section markers |
 | `no_phrases:<a;b>[@<path>]` | none of the phrases occur (case-insensitive), in the raw output or only at the path |
 | `no_substring:<s>[@<path>]` | the literal substring is absent, from the raw output or only at the path |

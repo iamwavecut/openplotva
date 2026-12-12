@@ -738,8 +738,8 @@ def run_check(check: str, fixture: Fixture, raw: str, parsed: Any, parse_note: s
         changes = {}
         for edit in edits:
             old, new = edit.get("original"), edit.get("replacement")
-            if old not in lines or old in changes or not isinstance(new, str):
-                return False, "unknown or duplicate lyric"
+            if old not in lines or not isinstance(new, str) or changes.get(old, new) != new:
+                return False, "unknown lyric or conflicting edit"
             changes[old] = new
         final = "\n".join(changes.get(line, line) for line in lines)
         return (final == fixture.data["expected_lyrics"], "compare corrected lines with reference")
