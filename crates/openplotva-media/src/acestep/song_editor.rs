@@ -13,6 +13,9 @@ use super::{
 
 pub const REJECTION: &str = "song lyrics failed editorial review";
 pub const TEMPERATURE: f64 = 0.15;
+/// A list of line edits needs less room than a full production brief.
+/// Limit the delay before fallback if generation enters a repetition loop.
+pub const MAX_OUTPUT_TOKENS: i32 = 3072;
 
 #[derive(Deserialize)]
 pub struct Review {

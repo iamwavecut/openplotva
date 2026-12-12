@@ -2427,7 +2427,7 @@ where
                         })
                         .collect(),
                     schema: editor.input_schema,
-                    max_tokens: SONG_OPTIMIZER_MAX_TOKENS,
+                    max_tokens: song_editor::MAX_OUTPUT_TOKENS,
                     temperature: song_editor::TEMPERATURE,
                     ..AifarmStructuredJsonRequest::default()
                 },
@@ -8823,6 +8823,7 @@ mod tests {
             edit["messages"][0]["content"],
             cached_system_content("editor")
         );
+        assert_eq!(edit["max_tokens"], 3072);
         assert!(result.lyrics.contains("window glass"));
         assert_eq!(result.brief["lyrics"], result.lyrics);
         let body: Value = serde_json::from_slice(&requests[0].body)?;

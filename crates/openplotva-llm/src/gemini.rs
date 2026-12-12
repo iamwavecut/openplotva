@@ -1373,6 +1373,7 @@ where
         let editor = song_editor::definition();
         let mut edit_request = gemini_song_prompt_request(messages, &editor, &model)
             .map_err(GeminiMediaPromptOptimizerError::Generate)?;
+        edit_request.generation_config.max_output_tokens = song_editor::MAX_OUTPUT_TOKENS;
         edit_request.generation_config.temperature = song_editor::TEMPERATURE;
         let response = self
             .send_forced_tool_request(&model, &edit_request, editor.name, editor.name)
@@ -3966,6 +3967,7 @@ mod tests {
         let state = transport.state();
         assert_eq!(state.requests.len(), 3);
         let edit: Value = serde_json::from_slice(&state.requests[2].body)?;
+        assert_eq!(edit["generationConfig"]["maxOutputTokens"], 3072);
         assert!(edit.get("cachedContent").is_none());
         assert_eq!(
             edit["tools"][0]["functionDeclarations"][0]["name"],
