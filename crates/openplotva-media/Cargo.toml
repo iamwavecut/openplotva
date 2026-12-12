@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+futures-util.workspace = true
 openplotva-prompts = { path = "../openplotva-prompts" }
 regex.workspace = true
 reqwest.workspace = true

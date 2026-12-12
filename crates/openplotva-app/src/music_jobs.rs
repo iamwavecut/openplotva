@@ -74,6 +74,8 @@ const SUPPORT_PHRASES: [&str; 15] = [
 /// Boxed future returned by music generation providers.
 pub type MusicGenerationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<GeneratedSongAudio, MusicGenerationError>> + Send + 'a>>;
+/// Boxed future returned by a music provider warm-up.
+pub type MusicPrewarmFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 /// Boxed future returned by song material providers.
 pub type SongMaterialFuture<'a> =
     Pin<Box<dyn Future<Output = Result<SongMaterial, MusicGenerationError>> + Send + 'a>>;
@@ -650,6 +652,11 @@ impl SongMaterialProvider for HeuristicSongMaterialProvider {
 pub trait MusicGenerator {
     /// Generate one song audio file.
     fn generate_song<'a>(&'a self, request: MusicGenerationRequest) -> MusicGenerationFuture<'a>;
+
+    /// Best-effort: ask the provider to load its model while the song material is written.
+    fn prewarm(&self) -> MusicPrewarmFuture<'_> {
+        Box::pin(async {})
+    }
 }
 
 /// Concrete ACE-Step music generator.
@@ -762,6 +769,33 @@ impl RoutedMusicGenerator {
 }
 
 impl MusicGenerator for RoutedMusicGenerator {
+    fn prewarm(&self) -> MusicPrewarmFuture<'_> {
+        Box::pin(async move {
+            let Some(endpoint) = self.walker.primary_endpoint(
+                MUSIC_WORKFLOW_KEY,
+                openplotva_llm::provider_schema::Protocol::AceStep,
+            ) else {
+                return;
+            };
+            let config = AceStepConfig {
+                base_url: endpoint,
+                ..self.base_config.clone()
+            }
+            .with_defaults();
+            let warmed = match AceStepClient::new(config) {
+                Ok(client) => client.warm_engine().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = warmed {
+                tracing::debug!(
+                    target: "openplotva::music",
+                    error = %error,
+                    "music engine warm-up was not accepted"
+                );
+            }
+        })
+    }
+
     fn generate_song<'a>(&'a self, request: MusicGenerationRequest) -> MusicGenerationFuture<'a> {
         Box::pin(async move {
             let request_for_attempts = request.clone();
@@ -1295,10 +1329,13 @@ where
                 effects
                     .signal_song_progress(params.chat_id, params.message_id)
                     .await;
-                let material = material_provider
-                    .build_song_material(&params, &topic)
-                    .await
-                    .map_err(|error| MusicJobError::from(error.message()))?;
+                // The provider loads its model while the director writes the song.
+                let ((), material) = futures_util::future::join(
+                    generator.prewarm(),
+                    material_provider.build_song_material(&params, &topic),
+                )
+                .await;
+                let material = material.map_err(|error| MusicJobError::from(error.message()))?;
                 let reference_audio = effects.reference_audio(&params).await;
                 let generated = generator
                     .generate_song(MusicGenerationRequest {
@@ -2075,8 +2112,8 @@ mod tests {
         AifarmSongMaterialProvider, FallbackSongPromptGenerator, GeneratedSongAudio,
         GeneratedSongSendPlan, HeuristicSongMaterialProvider, INSTRUMENTAL_VOCAL_LANGUAGE,
         MusicGenerationError, MusicGenerationFuture, MusicGenerationRequest, MusicGenerator,
-        MusicJobEffectFuture, MusicJobEffects, MusicJobExecutionOutcome, MusicQueuePollOptions,
-        MusicQueuePollOutcome, MusicReferenceAudio, NoSongLanguageHintStore,
+        MusicJobEffectFuture, MusicJobEffects, MusicJobExecutionOutcome, MusicPrewarmFuture,
+        MusicQueuePollOptions, MusicQueuePollOutcome, MusicReferenceAudio, NoSongLanguageHintStore,
         SongLanguageHintFuture, SongLanguageHintStore, SongMaterial, SongMaterialProvider,
         SongPromptFuture, SongPromptGenerator, build_song_caption_with_support,
         build_song_release_prompt, completion_voice, execute_music_gen_job, music_job_topic,
@@ -2415,6 +2452,11 @@ mod tests {
         .await;
         assert_eq!(replay.outcome, repeated.outcome);
         assert_eq!(generator.requests().len(), 1);
+        assert_eq!(
+            generator.prewarms(),
+            1,
+            "a replay of prepared media loads no model"
+        );
         assert_eq!(effects.preparations().len(), 1);
         assert_eq!(effects.persisted().len(), 1);
     }
@@ -2513,6 +2555,11 @@ mod tests {
         assert_eq!(sent[0].song.chat_id, 42);
         assert_eq!(sent[0].song.thread_id, Some(77));
         assert_eq!(generator.requests().len(), 1);
+        assert_eq!(
+            generator.prewarms(),
+            1,
+            "the provider warms up once per generated song"
+        );
         assert_eq!(generator.requests()[0].topic, "ночной город");
         assert_eq!(
             build_song_release_prompt(&generator.requests()[0].material.style),
@@ -2967,6 +3014,7 @@ mod tests {
     struct GeneratorStub {
         result: Arc<Mutex<Result<GeneratedSongAudio, MusicGenerationError>>>,
         requests: Arc<Mutex<Vec<MusicGenerationRequest>>>,
+        prewarms: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl GeneratorStub {
@@ -2974,7 +3022,12 @@ mod tests {
             Self {
                 result: Arc::new(Mutex::new(result)),
                 requests: Arc::new(Mutex::new(Vec::new())),
+                prewarms: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
+        }
+
+        fn prewarms(&self) -> usize {
+            self.prewarms.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn requests(&self) -> Vec<MusicGenerationRequest> {
@@ -2983,6 +3036,13 @@ mod tests {
     }
 
     impl MusicGenerator for GeneratorStub {
+        fn prewarm(&self) -> MusicPrewarmFuture<'_> {
+            Box::pin(async move {
+                self.prewarms
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+
         fn generate_song<'a>(
             &'a self,
             request: MusicGenerationRequest,

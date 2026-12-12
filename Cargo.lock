@@ -2179,6 +2179,7 @@ name = "openplotva-media"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "futures-util",
  "openplotva-prompts",
  "regex",
  "reqwest",
