@@ -93,7 +93,14 @@ jobs:
 
   pr-agent:
     name: PR-Agent review and suggestions
-    if: ${{ (github.event_name == 'workflow_dispatch' && github.repository == 'iamwavecut/openplotva' && github.actor == 'iamwavecut' && inputs.pr_number != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false && github.event.action != 'edited' && github.actor != 'github-actions[bot]') }}
+    # Set PR_AGENT_AUTO_REVIEW=true to resume automatic reviews after quota recovery.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.repository == 'iamwavecut/openplotva' &&
+       github.actor == 'iamwavecut' && inputs.pr_number != '') ||
+      (github.event_name == 'pull_request' && vars.PR_AGENT_AUTO_REVIEW == 'true' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.draft == false && github.event.action != 'edited' &&
+       github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
