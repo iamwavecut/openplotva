@@ -110,6 +110,32 @@ impl RoutedAttemptWalker {
             .map(|model| model.config.clone())
     }
 
+    /// Endpoint of the workflow's heaviest global primary when its provider speaks
+    /// `protocol`, for callers that prepare that provider before the walk starts.
+    #[must_use]
+    pub fn primary_endpoint(
+        &self,
+        workflow_key: &str,
+        protocol: openplotva_llm::provider_schema::Protocol,
+    ) -> Option<String> {
+        let table = self.handle.load();
+        let route = table.resolve(workflow_key, false)?;
+        let candidate = route
+            .primary
+            .iter()
+            .max_by_key(|candidate| candidate.weight)?;
+        let provider = table.provider(candidate.provider)?;
+        if provider.resolved_protocol() != Some(protocol) {
+            return None;
+        }
+        table
+            .model(candidate.model)
+            .and_then(|model| model.base_url.clone())
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| provider.endpoint.clone())
+            .filter(|url| !url.trim().is_empty())
+    }
+
     /// Admit one candidate through its lane queue. A free lane is taken at once.
     /// A candidate with an open breaker is never waited for. Otherwise the
     /// request waits in the lane queue until `admission_deadline - reserve`,
@@ -1144,6 +1170,35 @@ mod tests {
             Arc::new(TriggerState::new()),
             Arc::new(PoolRegistry::new()),
         )
+    }
+
+    #[test]
+    fn primary_endpoint_needs_the_requested_protocol() {
+        use openplotva_llm::provider_schema::Protocol;
+
+        let mut snap = snapshot(json!({}), json!({}));
+        snap.providers[0].protocol = Some("acestep".to_owned());
+        snap.providers[0].endpoint = Some("http://farm:8027".to_owned());
+        let walker = walker_for(snap.clone());
+        assert_eq!(
+            walker
+                .primary_endpoint("dialog", Protocol::AceStep)
+                .as_deref(),
+            Some("http://farm:8027")
+        );
+        assert_eq!(
+            walker.primary_endpoint("dialog", Protocol::OpenAiCompat),
+            None
+        );
+        assert_eq!(walker.primary_endpoint("music", Protocol::AceStep), None);
+
+        snap.models[0].base_url = Some("http://model:9000".to_owned());
+        assert_eq!(
+            walker_for(snap)
+                .primary_endpoint("dialog", Protocol::AceStep)
+                .as_deref(),
+            Some("http://model:9000")
+        );
     }
 
     fn snapshot_with_fallback() -> RoutingSnapshot {

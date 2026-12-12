@@ -34,6 +34,11 @@ pub const SONG_VOCALS: [&str; 5] = ["male", "female", "duet", "choir", "instrume
 pub const DEFAULT_SONG_STYLE_TAGS: &str =
     "indie pop, clear vocal, acoustic guitar, emotional, 96 BPM";
 
+/// Parallel range requests for audio the music service returns by URL: one TCP
+/// connection over the high-latency farm uplink carries 0.35-0.9 MB/s.
+const AUDIO_DOWNLOAD_PARTS: u64 = 6;
+/// The warm-up call only queues a model load on the music service.
+const ENGINE_WARM_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOGGED_ERROR_BODY_BYTES: usize = 4096;
 const LOGGED_ERROR_BODY_SUFFIX: &str = "...[truncated]";
 const FILE_CANDIDATE_KEYS: [&str; 5] = ["file", "url", "audio", "audio_url", "path"];
@@ -226,6 +231,7 @@ impl AceStepClient {
         let mut audio_config = json!({
             "format": audio_format,
             "vocal_language": vocal_language,
+            "delivery": "url",
         });
         if let Some(max_seconds) = req.max_seconds.filter(|seconds| *seconds > 0)
             && let Some(config) = audio_config.as_object_mut()
@@ -249,7 +255,100 @@ impl AceStepClient {
         let body = self
             .success_bytes("POST", "/v1/chat/completions", response)
             .await?;
-        parse_completion_response(&body, &audio_format)
+        let reply = parse_completion_response(&body)?;
+        let (audio_data, extension) = match reply.audio {
+            CompletionAudio::Inline { data, extension } => (data, extension),
+            CompletionAudio::Remote { url, bytes } => {
+                let data = self.download_audio_parts(&url, bytes).await?;
+                (data, extension_from_url(&url))
+            }
+        };
+        if audio_data.is_empty() {
+            return Err(AceStepError::InvalidResponse(
+                "completion audio is empty".to_owned(),
+            ));
+        }
+        let extension = if extension.is_empty() {
+            audio_format
+        } else {
+            extension
+        };
+        Ok(CompletionResult {
+            audio_data,
+            file_name: format!("song.{extension}"),
+            content: reply.content,
+            seed: reply.seed,
+            duration_seconds: reply.duration_seconds,
+            model: reply.model,
+        })
+    }
+
+    /// Ask the music service to load its model ahead of a generation request.
+    pub async fn warm_engine(&self) -> Result<(), AceStepError> {
+        let response = self
+            .auth(self.http.post(self.cfg.endpoint("/v1/engine/warm")))
+            .timeout(ENGINE_WARM_TIMEOUT)
+            .send()
+            .await
+            .map_err(AceStepError::Http)?;
+        self.success_bytes("POST", "/v1/engine/warm", response)
+            .await
+            .map(|_| ())
+    }
+
+    /// Fetch completion audio served by URL in parallel byte ranges; a single GET when
+    /// the size is unknown or the server does not answer a range.
+    async fn download_audio_parts(
+        &self,
+        url: &str,
+        bytes: Option<u64>,
+    ) -> Result<Vec<u8>, AceStepError> {
+        let resolved = self.build_audio_url(url);
+        if resolved.is_empty() {
+            return Err(AceStepError::InvalidResponse(
+                "completion audio url is invalid".to_owned(),
+            ));
+        }
+        let Some(size) = bytes.filter(|size| *size > 0) else {
+            return Ok(self.download_audio(url).await?.data);
+        };
+        let step = size.div_ceil(AUDIO_DOWNLOAD_PARTS);
+        let ranges = (0..AUDIO_DOWNLOAD_PARTS)
+            .map(|part| (part * step, ((part + 1) * step).min(size)))
+            .filter(|(start, end)| start < end);
+        let parts = ranges.map(|(start, end)| {
+            let request = self
+                .auth(self.http.get(&resolved))
+                .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1));
+            async move {
+                let response = request.send().await.map_err(AceStepError::Http)?;
+                if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(AceStepError::InvalidResponse(format!(
+                        "range request answered {}",
+                        response.status().as_u16()
+                    )));
+                }
+                let body = response.bytes().await.map_err(AceStepError::Http)?;
+                if body.len() as u64 != end - start {
+                    return Err(AceStepError::InvalidResponse(
+                        "range answer has the wrong length".to_owned(),
+                    ));
+                }
+                Ok(body)
+            }
+        });
+        match futures_util::future::try_join_all(parts).await {
+            Ok(chunks) => Ok(chunks.concat()),
+            Err(error) => {
+                tracing::warn!(
+                    target: "openplotva::media::acestep",
+                    url = %resolved,
+                    error = %error,
+                    "parallel audio download failed; fetching it in one request"
+                );
+                Ok(self.download_audio(url).await?.data)
+            }
+        }
     }
 
     /// Submit a native ACE-Step task.
@@ -1545,10 +1644,21 @@ fn write_tagged_text(out: &mut String, tag: &str, value: &str) {
     }
 }
 
-fn parse_completion_response(
-    body: &[u8],
-    fallback_format: &str,
-) -> Result<CompletionResult, AceStepError> {
+/// Completion audio: inline as a data URL, or a URL to fetch (with its size when known).
+enum CompletionAudio {
+    Inline { data: Vec<u8>, extension: String },
+    Remote { url: String, bytes: Option<u64> },
+}
+
+struct CompletionReply {
+    audio: CompletionAudio,
+    content: String,
+    seed: Option<i64>,
+    duration_seconds: Option<f64>,
+    model: String,
+}
+
+fn parse_completion_response(body: &[u8]) -> Result<CompletionReply, AceStepError> {
     let value: Value = serde_json::from_slice(body).map_err(AceStepError::Json)?;
     if let Some(message) = value
         .get("error")
@@ -1573,28 +1683,30 @@ fn parse_completion_response(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let data_url = choice
-        .pointer("/message/audio/0/audio_url/url")
+    let audio_url = choice
+        .pointer("/message/audio/0/audio_url")
+        .ok_or_else(|| {
+            AceStepError::InvalidResponse("completion response has no audio".to_owned())
+        })?;
+    let url = audio_url
+        .get("url")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .ok_or_else(|| {
             AceStepError::InvalidResponse("completion response has no audio".to_owned())
         })?;
-    let (audio_data, ext) = decode_data_url(data_url)?;
-    if audio_data.is_empty() {
-        return Err(AceStepError::InvalidResponse(
-            "decoded audio is empty".to_owned(),
-        ));
-    }
-    let ext = if ext.is_empty() {
-        fallback_format.to_owned()
+    let audio = if url.starts_with("data:") {
+        let (data, extension) = decode_data_url(url)?;
+        CompletionAudio::Inline { data, extension }
     } else {
-        ext
+        CompletionAudio::Remote {
+            url: url.to_owned(),
+            bytes: audio_url.get("bytes").and_then(Value::as_u64),
+        }
     };
-    Ok(CompletionResult {
-        audio_data,
-        file_name: format!("song.{ext}"),
+    Ok(CompletionReply {
+        audio,
         content,
         seed: value.pointer("/usage/seed").and_then(Value::as_i64),
         duration_seconds: value
@@ -1608,6 +1720,15 @@ fn parse_completion_response(
             .unwrap_or_default()
             .to_owned(),
     })
+}
+
+fn extension_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 fn decode_data_url(data_url: &str) -> Result<(Vec<u8>, String), AceStepError> {
@@ -2097,17 +2218,17 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AceStepApiMode, AceStepClient, AceStepConfig, CompletionRequest,
+        AceStepApiMode, AceStepClient, AceStepConfig, CompletionAudio, CompletionRequest,
         MAX_LOGGED_ERROR_BODY_BYTES, ReleaseTaskRequest, SONG_LANGUAGE_INVALID_REJECTION,
         SONG_LYRICS_LANGUAGE_REJECTION, SONG_LYRICS_STRUCTURE_REJECTION, SONG_MAX_TAGS,
         SONG_STYLE_INVALID_REJECTION, SongPromptPayload, SongPromptRequest, SongTagList,
         TaskStatus, bounded_http_error_body, build_audio_url, build_song_file_name,
         build_song_release_prompt, canonicalize_song_lyrics, compile_song_tags,
-        detect_song_language, extract_files, extract_task_id_list, instrumental_skeleton,
-        lenient_number, normalize_song_language, normalize_song_prompt_input,
-        normalize_song_prompt_payload, normalize_song_tag, parse_completion_response,
-        parse_query_items, query_result_items, release_task_id, render_song_director_messages_with,
-        section_marker, song_max_audio_seconds,
+        detect_song_language, extension_from_url, extract_files, extract_task_id_list,
+        instrumental_skeleton, lenient_number, normalize_song_language,
+        normalize_song_prompt_input, normalize_song_prompt_payload, normalize_song_tag,
+        parse_completion_response, parse_query_items, query_result_items, release_task_id,
+        render_song_director_messages_with, section_marker, song_max_audio_seconds,
     };
 
     fn prompt_store_with(files: &[(&str, &str)]) -> openplotva_prompts::PromptStore {
@@ -2177,6 +2298,45 @@ mod tests {
             for response in responses {
                 let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
                 let request = read_http_request(&mut stream)?;
+                write_http_response(&mut stream, &response)?;
+                captured.push(request);
+            }
+            Ok(captured)
+        });
+        (base_url, handle)
+    }
+
+    /// Answers the completion, then each range request with its slice of `audio`.
+    fn spawn_range_fixture(
+        completion: String,
+        audio: Vec<u8>,
+        range_requests: usize,
+    ) -> (
+        String,
+        thread::JoinHandle<Result<Vec<CapturedHttpRequest>, String>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(range_requests + 1);
+            for index in 0..=range_requests {
+                let (mut stream, _) = listener.accept().map_err(|error| error.to_string())?;
+                let request = read_http_request(&mut stream)?;
+                let response = if index == 0 {
+                    FixtureHttpResponse::json(&completion)
+                } else {
+                    let range = request_header(&request, "range")
+                        .and_then(|value| value.strip_prefix("bytes="))
+                        .and_then(|value| value.split_once('-'))
+                        .ok_or("missing range")?;
+                    let start: usize = range.0.parse().map_err(|_| "bad range start")?;
+                    let end: usize = range.1.parse().map_err(|_| "bad range end")?;
+                    FixtureHttpResponse {
+                        status: 206,
+                        headers: Vec::new(),
+                        body: audio[start..=end].to_vec(),
+                    }
+                };
                 write_http_response(&mut stream, &response)?;
                 captured.push(request);
             }
@@ -2310,15 +2470,33 @@ mod tests {
 
     #[test]
     fn completion_response_decodes_audio_data_url() -> Result<(), Box<dyn std::error::Error>> {
-        let result = parse_completion_response(
+        let reply = parse_completion_response(
             br#"{"choices":[{"message":{"content":"ok","audio":[{"audio_url":{"url":"data:audio/mpeg;base64,QUJD"}}]}}]}"#,
-            "mp3",
         )?;
 
-        assert_eq!(result.audio_data, b"ABC");
-        assert_eq!(result.file_name, "song.mp3");
-        assert_eq!(result.content, "ok");
-        assert_eq!(result.model, "");
+        let CompletionAudio::Inline { data, extension } = reply.audio else {
+            return Err("expected inline audio".into());
+        };
+        assert_eq!(data, b"ABC");
+        assert_eq!(extension, "mp3");
+        assert_eq!(reply.content, "ok");
+        assert_eq!(reply.model, "");
+        Ok(())
+    }
+
+    #[test]
+    fn completion_response_reads_url_audio_and_its_size() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let reply = parse_completion_response(
+            br#"{"choices":[{"message":{"audio":[{"audio_url":{"url":"/v1/audio/song-x/song.mp3","bytes":3105308}}]}}]}"#,
+        )?;
+
+        let CompletionAudio::Remote { url, bytes } = reply.audio else {
+            return Err("expected audio by URL".into());
+        };
+        assert_eq!(url, "/v1/audio/song-x/song.mp3");
+        assert_eq!(bytes, Some(3_105_308));
+        assert_eq!(extension_from_url(&url), "mp3");
         Ok(())
     }
 
@@ -2328,13 +2506,10 @@ mod tests {
         let from_usage = parse_completion_response(
             format!(r#"{{"model":"requested",{audio},"usage":{{"model":"ACE-Music/ACE-Music-V1-Flash"}}}}"#)
                 .as_bytes(),
-            "mp3",
         )?;
         assert_eq!(from_usage.model, "ACE-Music/ACE-Music-V1-Flash");
-        let from_top_level = parse_completion_response(
-            format!(r#"{{"model":"requested",{audio}}}"#).as_bytes(),
-            "mp3",
-        )?;
+        let from_top_level =
+            parse_completion_response(format!(r#"{{"model":"requested",{audio}}}"#).as_bytes())?;
         assert_eq!(from_top_level.model, "requested");
         Ok(())
     }
@@ -2392,10 +2567,69 @@ mod tests {
         assert_eq!(body["audio_config"]["format"], "mp3");
         assert_eq!(body["audio_config"]["vocal_language"], "ru");
         assert_eq!(body["audio_config"]["max_seconds"], 200);
+        assert_eq!(body["audio_config"]["delivery"], "url");
         assert_eq!(body["messages"][0]["role"], "user");
         let content = body["messages"][0]["content"].as_str().unwrap_or_default();
         assert!(content.contains("<prompt>neon rain</prompt>"));
         assert!(content.contains("<lyrics>lyrics</lyrics>"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_client_fetches_url_audio_in_parallel_ranges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let audio: Vec<u8> = (0..1000_u32).map(|index| (index % 251) as u8).collect();
+        let completion = format!(
+            r#"{{"choices":[{{"message":{{"audio":[{{"audio_url":{{"url":"/v1/audio/song-x/song.mp3","bytes":{}}}}}]}}}}],"usage":{{"model":"m"}}}}"#,
+            audio.len()
+        );
+        let (base_url, handle) = spawn_range_fixture(completion, audio.clone(), 6);
+        let client = test_client(base_url, AceStepApiMode::Completion);
+
+        let result = client
+            .generate_completion(CompletionRequest {
+                prompt: "neon rain".to_owned(),
+                lyrics: "lyrics".to_owned(),
+                vocal_language: "ru".to_owned(),
+                ..CompletionRequest::default()
+            })
+            .await?;
+        let requests = collect_requests(handle)?;
+
+        assert_eq!(result.audio_data, audio);
+        assert_eq!(result.file_name, "song.mp3");
+        assert_eq!(result.model, "m");
+        let mut ranges: Vec<String> = requests[1..]
+            .iter()
+            .filter(|request| request.path == "/v1/audio/song-x/song.mp3")
+            .filter_map(|request| request_header(request, "range").map(str::to_owned))
+            .collect();
+        ranges.sort();
+        assert_eq!(
+            ranges,
+            [
+                "bytes=0-166",
+                "bytes=167-333",
+                "bytes=334-500",
+                "bytes=501-667",
+                "bytes=668-834",
+                "bytes=835-999"
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_engine_posts_to_the_music_service() -> Result<(), Box<dyn std::error::Error>> {
+        let (base_url, handle) =
+            spawn_http_sequence(vec![FixtureHttpResponse::json(r#"{"started":true}"#)]);
+        let client = test_client(base_url, AceStepApiMode::Completion);
+
+        client.warm_engine().await?;
+        let requests = collect_requests(handle)?;
+
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/engine/warm");
         Ok(())
     }
 
