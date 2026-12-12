@@ -1,5 +1,7 @@
 //! ACE-Step music API client and song material helpers.
 
+pub mod song_editor;
+
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose};
@@ -606,6 +608,8 @@ pub struct SongPromptRequest {
     pub user_full_name: String,
     /// Interface language hint; the director may override it from the request.
     pub language_hint: String,
+    /// The job supplies final lyrics separately from the director request.
+    pub has_lyrics_override: bool,
     /// Pre-gathered chat/memory context, already trimmed to a budget.
     pub context: String,
     pub user_id: i64,
@@ -1003,7 +1007,7 @@ fn lyrics_copied_from_request(lyrics: &str, request_text: &str) -> bool {
         text.lines()
             .filter(|line| section_marker(line.trim()).is_none())
             .flat_map(str::split_whitespace)
-            .map(str::to_owned)
+            .map(|word| word.trim_matches(['«', '»', '"', '“', '”']).to_lowercase())
             .collect::<Vec<_>>()
     };
     let sung = words(lyrics);
@@ -1026,6 +1030,7 @@ pub const SONG_LANGUAGE_INVALID_REJECTION: &str = "song vocal language is invali
 /// key off these markers to fall through to another routed model; keeping them
 /// as the same constants the validator throws makes that contract compile-time.
 pub const INVALID_SONG_MATERIAL_MARKERS: &[&str] = &[
+    song_editor::REJECTION,
     SONG_STYLE_INVALID_REJECTION,
     SONG_LYRICS_STRUCTURE_REJECTION,
     SONG_LYRICS_LANGUAGE_REJECTION,
@@ -1543,11 +1548,15 @@ fn foreign_script_line_share(text: &str, language: &str) -> f64 {
 /// Cheap sanity check that the lyrics are written in the declared language's script.
 #[must_use]
 pub fn lyrics_script_matches_language(text: &str, language: &str) -> bool {
-    let cyrillic = text
-        .chars()
+    let letters = text
+        .lines()
+        .filter(|line| section_marker(line.trim()).is_none())
+        .flat_map(str::chars);
+    let cyrillic = letters
+        .clone()
         .filter(|ch| ('\u{0400}'..='\u{04ff}').contains(ch))
         .count();
-    let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+    let latin = letters.filter(char::is_ascii_alphabetic).count();
     match language {
         "ru" | "uk" | "be" => cyrillic >= latin,
         "ja" | "ko" | "zh" => true,

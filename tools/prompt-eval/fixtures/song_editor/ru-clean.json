@@ -1,0 +1,28 @@
+{
+  "flow": "song_editor",
+  "id": "song_editor/ru-clean",
+  "prompt": "music/song_editor",
+  "schema": "song_editor",
+  "tool_name": "song_editor",
+  "request": {
+    "temperature": 0.15,
+    "max_tokens": 8192
+  },
+  "vars": {
+    "request": "Песня о разлуке",
+    "topic": "Ночной перрон",
+    "title": "Ночной перрон",
+    "genre": "acoustic pop",
+    "language": "ru",
+    "lyrics": "[Verse 1 - Soft Guitar]\nУ перрона дремлют ели,\nСнег ложится на стекло.\nМы проститься не успели,\nВсё метелью замело.\n\n[Chorus]\nЯ стою перед тобой,\nТы зовёшь меня домой.\nЯ смотрю в твои глаза,\nПо щеке бежит слеза.",
+    "syllables": "8,7,8,7 / 7,7,7,7"
+  },
+  "expected_lyrics": "[Verse 1 - Soft Guitar]\nУ перрона дремлют ели,\nСнег ложится на стекло.\nМы проститься не успели,\nВсё метелью замело.\n\n[Chorus]\nЯ стою перед тобой,\nТы зовёшь меня домой.\nЯ смотрю в твои глаза,\nПо щеке бежит слеза.",
+  "checks": [
+    "strict_json",
+    "schema",
+    "equals:language_ok=True",
+    "equals:verse_ok=True",
+    "song_edit"
+  ]
+}

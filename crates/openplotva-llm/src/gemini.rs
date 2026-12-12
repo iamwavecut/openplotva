@@ -1361,8 +1361,26 @@ where
             .await?;
         let payload: openplotva_media::acestep::SongPromptPayload =
             serde_json::from_value(payload).map_err(GeminiMediaPromptOptimizerError::Decode)?;
-        openplotva_media::acestep::normalize_song_prompt_payload_for_request(payload, &request)
-            .map_err(|error| GeminiMediaPromptOptimizerError::Tool(error.to_string()))
+        use openplotva_media::acestep::{self, song_editor};
+        let invalid =
+            |error: acestep::AceStepError| GeminiMediaPromptOptimizerError::Tool(error.to_string());
+        let draft = acestep::normalize_song_prompt_payload_for_request(payload, &request)
+            .map_err(invalid)?;
+        let Some(messages) = song_editor::messages(self.prompt_store.as_deref(), &request, &draft)?
+        else {
+            return Ok(draft);
+        };
+        let editor = song_editor::definition();
+        let mut edit_request = gemini_song_prompt_request(messages, &editor, &model)
+            .map_err(GeminiMediaPromptOptimizerError::Generate)?;
+        edit_request.generation_config.temperature = song_editor::TEMPERATURE;
+        let response = self
+            .send_forced_tool_request(&model, &edit_request, editor.name, editor.name)
+            .await?;
+        let review = serde_json::from_value(response).map_err(|_| {
+            GeminiMediaPromptOptimizerError::Tool(song_editor::REJECTION.to_owned())
+        })?;
+        song_editor::apply(draft, &request, review).map_err(invalid)
     }
 
     async fn run_optimizer(
@@ -3904,6 +3922,11 @@ mod tests {
                     "finishReason": "STOP"
                 }]
             }))),
+            Ok(json_response(
+                json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{
+                "name":"song_editor","args":{"audit":"rain","edits":[],"language_ok":true,"verse_ok":true}
+            }}]},"finishReason":"STOP"}]}),
+            )),
         ]);
         let optimizer = GeminiMediaPromptOptimizer::with_transport(
             GeminiMediaPromptOptimizerConfig {
@@ -3916,6 +3939,9 @@ mod tests {
         .with_prompt_store(prompt_store_with(&[(
             "music/song_director.prompt",
             "{{role \"system\"}}custom gemini song {{topic}}{{role \"user\"}}custom gemini user {{languageHint}}",
+        ), (
+            "music/song_editor.prompt",
+            "{{role \"system\"}}editor{{role \"user\"}}{{lyrics}}",
         )]));
 
         let got = optimizer
@@ -3938,7 +3964,14 @@ mod tests {
         );
         assert!(got.style.ends_with(", 102 BPM"), "{}", got.style);
         let state = transport.state();
-        assert_eq!(state.requests.len(), 2);
+        assert_eq!(state.requests.len(), 3);
+        let edit: Value = serde_json::from_slice(&state.requests[2].body)?;
+        assert!(edit.get("cachedContent").is_none());
+        assert_eq!(
+            edit["tools"][0]["functionDeclarations"][0]["name"],
+            "song_editor"
+        );
+        assert_eq!(edit["contents"][0]["parts"][0]["text"], got.lyrics);
         let cache_body: Value = serde_json::from_slice(&state.requests[0].body)?;
         assert_eq!(cache_body["model"], "models/gemini-2.5-flash-lite");
         assert!(

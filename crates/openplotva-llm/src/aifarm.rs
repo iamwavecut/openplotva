@@ -2406,8 +2406,37 @@ where
                 source: openplotva_media::acestep::AceStepError::Json(source),
             }
         })?;
-        openplotva_media::acestep::normalize_song_prompt_payload_for_request(payload, &request)
-            .map_err(|source| AifarmMediaOptimizerError::SongPrompt { source })
+        use openplotva_media::acestep::{self, song_editor};
+        let invalid = |source| AifarmMediaOptimizerError::SongPrompt { source };
+        let draft = acestep::normalize_song_prompt_payload_for_request(payload, &request)
+            .map_err(invalid)?;
+        let Some(messages) = song_editor::messages(self.client.prompt_store(), &request, &draft)?
+        else {
+            return Ok(draft);
+        };
+        let editor = song_editor::definition();
+        let content = self
+            .generate_json(
+                AifarmStructuredJsonRequest {
+                    name: editor.name.to_owned(),
+                    messages: messages
+                        .into_iter()
+                        .map(|message| AifarmStructuredJsonMessage {
+                            role: message.role,
+                            content: message.content,
+                        })
+                        .collect(),
+                    schema: editor.input_schema,
+                    max_tokens: SONG_OPTIMIZER_MAX_TOKENS,
+                    temperature: song_editor::TEMPERATURE,
+                    ..AifarmStructuredJsonRequest::default()
+                },
+                on_status,
+            )
+            .await?;
+        let review = serde_json::from_str(&content)
+            .map_err(|source| invalid(acestep::AceStepError::Json(source)))?;
+        song_editor::apply(draft, &request, review).map_err(invalid)
     }
 
     /// Write the video model's prompt for a clip from the user's `request` and the dialog's
@@ -8720,12 +8749,25 @@ mod tests {
                 }
             }]
         });
-        let transport = FakeTransport::new(vec![Ok(AifarmHttpResponse {
-            status_code: 200,
-            status_text: "OK".to_owned(),
-            body: serde_json::to_vec(&response)?,
-            ..AifarmHttpResponse::default()
-        })]);
+        let transport = FakeTransport::new(vec![
+            Ok(AifarmHttpResponse {
+                status_code: 200,
+                status_text: "OK".to_owned(),
+                body: serde_json::to_vec(&response)?,
+                ..AifarmHttpResponse::default()
+            }),
+            Ok(AifarmHttpResponse {
+                status_code: 200,
+                status_text: "OK".to_owned(),
+                body: serde_json::to_vec(&json!({"choices":[{"message":{
+                    "role":"assistant", "content":json!({
+                        "audit":"rain", "edits":[{"original":"Neon rain on the windshield glass,", "replacement":"Neon rain on the window glass,"}],
+                        "language_ok":true,"verse_ok":true
+                    }).to_string()
+                }}]}))?,
+                ..AifarmHttpResponse::default()
+            }),
+        ]);
         let generator = AifarmStructuredJsonGenerator::with_transport(
             AifarmStructuredJsonConfig {
                 client: AifarmClientConfig {
@@ -8739,6 +8781,9 @@ mod tests {
         .with_prompt_store(prompt_store_with(&[(
             "music/song_director.prompt",
             "{{role \"system\"}}custom song system {{topic}}{{role \"user\"}}custom song user {{request}} {{languageHint}}",
+        ), (
+            "music/song_editor.prompt",
+            "{{role \"system\"}}editor{{role \"user\"}}{{lyrics}}",
         )]));
 
         let result = generator
@@ -8768,7 +8813,18 @@ mod tests {
         assert!(result.lyrics.starts_with("[Verse 1]\nNeon rain"));
 
         let requests = transport.requests();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+        let edit: Value = serde_json::from_slice(&requests[1].body)?;
+        assert_eq!(
+            edit["response_format"]["json_schema"]["name"],
+            "song_editor"
+        );
+        assert_eq!(
+            edit["messages"][0]["content"],
+            cached_system_content("editor")
+        );
+        assert!(result.lyrics.contains("window glass"));
+        assert_eq!(result.brief["lyrics"], result.lyrics);
         let body: Value = serde_json::from_slice(&requests[0].body)?;
         assert_eq!(
             body["response_format"]["json_schema"]["name"],

@@ -620,6 +620,7 @@ where
                 .build_song_prompt(SongPromptRequest {
                     topic: topic.to_owned(),
                     request_text: song_meta.request_text,
+                    has_lyrics_override: !params.lyrics.trim().is_empty(),
                     user_full_name: params.user_full_name.clone(),
                     language_hint,
                     context,

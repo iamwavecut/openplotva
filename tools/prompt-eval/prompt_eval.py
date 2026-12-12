@@ -730,9 +730,25 @@ def run_check(check: str, fixture: Fixture, raw: str, parsed: Any, parse_note: s
         schema = load_schema(fixture.data.get("schema"))
         errors = schema_errors(parsed, schema) if schema else ["no schema"]
         return not errors, "; ".join(errors[:3]) or "ok"
+    if name == "song_edit":
+        edits = parsed.get("edits") if isinstance(parsed, dict) else None
+        if not isinstance(edits, list) or not all(isinstance(item, dict) for item in edits):
+            return False, "invalid edits"
+        lines = fixture.data["vars"]["lyrics"].splitlines()
+        changes = {}
+        for edit in edits:
+            old, new = edit.get("original"), edit.get("replacement")
+            if old not in lines or old in changes or not isinstance(new, str):
+                return False, "unknown or duplicate lyric"
+            changes[old] = new
+        final = "\n".join(changes.get(line, line) for line in lines)
+        return (final == fixture.data["expected_lyrics"], "compare corrected lines with reference")
     if name == "lang":
         lang, _, path = arg.partition(":")
         texts = strings_in(walk(parsed, path)) if (path and parsed is not None) else [raw]
+        if path == "lyrics":
+            texts = [line for text in texts for line in text.splitlines()
+                     if not re.fullmatch(r"\s*\[[^\[\]]+\]\s*", line)]
         share = script_share(texts, lang)
         return share >= 0.9, f"{lang} share {share:.2f}"
     if name in ("no_phrases", "no_substring"):
@@ -926,6 +942,8 @@ SELF_TEST_CASES = [
     ("strict_json", '```json\n{"a": 1}\n```', False),
     ("lang:ru", "Кот спит на батарее", True),
     ("lang:ru", "The cat sleeps", False),
+    ("lang:ru:lyrics", json.dumps({"lyrics": "[Verse - Soft Guitar]\nКот спит"}), True),
+    ("lang:ru:lyrics", json.dumps({"lyrics": "[Куплет]\nCat sleeps"}), False),
     ("no_phrases:but wait;let me think", '{"x": "fine"}', True),
     ("no_phrases:but wait;let me think", '{"x": "but wait, no"}', False),
     ("no_substring:|", '{"outputs": ["a cat"]}', True),

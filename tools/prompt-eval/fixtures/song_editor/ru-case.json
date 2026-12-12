@@ -1,0 +1,28 @@
+{
+  "flow": "song_editor",
+  "id": "song_editor/ru-case",
+  "prompt": "music/song_editor",
+  "schema": "song_editor",
+  "tool_name": "song_editor",
+  "request": {
+    "temperature": 0.15,
+    "max_tokens": 8192
+  },
+  "vars": {
+    "request": "Припев о прощании",
+    "topic": "Ночной перрон",
+    "title": "Ночной перрон",
+    "genre": "acoustic pop",
+    "language": "ru",
+    "lyrics": "[Chorus]\nЯ стою перед тебя,\nТы зовёшь меня домой.\nЯ смотрю в твои глаза,\nПо щеке бежит слеза.",
+    "syllables": "7,7,7,7"
+  },
+  "expected_lyrics": "[Chorus]\nЯ стою перед тобой,\nТы зовёшь меня домой.\nЯ смотрю в твои глаза,\nПо щеке бежит слеза.",
+  "checks": [
+    "strict_json",
+    "schema",
+    "equals:language_ok=True",
+    "equals:verse_ok=True",
+    "song_edit"
+  ]
+}
