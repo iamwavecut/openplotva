@@ -10157,6 +10157,20 @@ mod tests {
     }
 
     #[test]
+    fn song_prompt_optimizer_has_one_gpu0_primary_and_no_fallbacks() {
+        const UP: &str = include_str!("../../../migrations/217_song_prompt_optimizer.up.sql");
+        const DOWN: &str = include_str!("../../../migrations/217_song_prompt_optimizer.down.sql");
+
+        assert!(UP.contains("VALUES ('song_prompt_optimizer', 'chat', FALSE, 1, 1, 0)"));
+        assert!(UP.contains("'song_prompt_optimizer', 'global', 'primary'"));
+        assert!(UP.contains("provider.name = 'aifarm-vllm-gpu0'"));
+        assert!(UP.contains("model.model_name = 'Gemma 4 26B Heretic'"));
+        assert!(!UP.contains("'fallback'"));
+        assert!(!UP.contains("'media_prompt_optimizer'"));
+        assert!(DOWN.contains("DELETE FROM workflows WHERE key = 'song_prompt_optimizer'"));
+    }
+
+    #[test]
     fn translation_workflow_routes_like_dialog_and_is_reversible() {
         const UP: &str = include_str!("../../../migrations/207_translation_workflow.up.sql");
         const DOWN: &str = include_str!("../../../migrations/207_translation_workflow.down.sql");

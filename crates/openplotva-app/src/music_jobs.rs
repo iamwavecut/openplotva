@@ -390,6 +390,8 @@ where
     }
 }
 
+pub const SONG_PROMPT_WORKFLOW: &str = "song_prompt_optimizer";
+
 #[derive(Clone)]
 pub struct RoutedSongPromptGenerator {
     walker: RoutedAttemptWalker,
@@ -405,7 +407,7 @@ impl RoutedSongPromptGenerator {
         prompt_store: Arc<openplotva_prompts::PromptStore>,
     ) -> Self {
         Self {
-            walker,
+            walker: walker.with_model_output_retries(1),
             config: config.clone(),
             prompt_store,
         }
@@ -421,7 +423,7 @@ impl SongPromptGenerator for RoutedSongPromptGenerator {
                 .walker
                 .run(
                     RoutedRequestContext {
-                        workflow_key: "media_prompt_optimizer".to_owned(),
+                        workflow_key: SONG_PROMPT_WORKFLOW.to_owned(),
                         queue_name: Some(MUSIC_VIP_QUEUE_NAME.to_owned()),
                         user_id: (request.user_id != 0).then_some(request.user_id),
                         message_id: (request.message_id != 0).then_some(request.message_id),
@@ -490,16 +492,12 @@ fn song_prompt_retryable_reason(error: &MusicGenerationError) -> Option<FailureR
     match error {
         MusicGenerationError::EmptyTopic | MusicGenerationError::Provider(_) => None,
         MusicGenerationError::Material(message) => {
-            // The model answered but produced unusable material - the
-            // validator rejected it, or the output budget ran out mid-JSON
-            // (observed live: Gemma reasoned at length and truncated the
-            // lyrics at 1145 chars). Fall through to the next routed model
-            // instead of dying terminally.
+            // Sample again on the same model without charging its circuit breaker.
             if openplotva_media::acestep::is_invalid_song_material_message(message)
                 || message.contains("song reprompt: decode response:")
                 || openplotva_llm::retry::is_truncated_model_output_message(message)
             {
-                return Some(FailureReason::ProviderProtocolError);
+                return Some(FailureReason::ModelOutputRejected);
             }
             retryable_reason_from_message(message)
         }
@@ -2042,7 +2040,7 @@ mod tests {
     };
 
     #[test]
-    fn invalid_song_material_falls_through_to_the_next_routed_model() {
+    fn invalid_song_material_requests_a_fresh_sample() {
         use openplotva_llm::retry::FailureReason;
 
         use super::{MusicGenerationError, song_prompt_retryable_reason};
@@ -2053,7 +2051,14 @@ mod tests {
         );
         assert_eq!(
             song_prompt_retryable_reason(&error),
-            Some(FailureReason::ProviderProtocolError)
+            Some(FailureReason::ModelOutputRejected)
+        );
+        let editorial = MusicGenerationError::Material(
+            "song reprompt failed: song reprompt: song lyrics failed editorial review: unresolved language or verse defect".to_owned(),
+        );
+        assert_eq!(
+            song_prompt_retryable_reason(&editorial),
+            Some(FailureReason::ModelOutputRejected)
         );
         let truncated = MusicGenerationError::Material(
             "song reprompt failed: structured JSON response: chat completion output \
@@ -2062,7 +2067,7 @@ mod tests {
         );
         assert_eq!(
             song_prompt_retryable_reason(&truncated),
-            Some(FailureReason::ProviderProtocolError)
+            Some(FailureReason::ModelOutputRejected)
         );
         let unrelated = MusicGenerationError::Material("some other material problem".to_owned());
         assert_eq!(song_prompt_retryable_reason(&unrelated), None);
@@ -2071,13 +2076,13 @@ mod tests {
     }
 
     #[test]
-    fn song_director_schema_errors_try_the_next_model() {
+    fn song_director_schema_errors_request_a_fresh_sample() {
         let error = super::MusicGenerationError::Material(
             "song reprompt failed: song reprompt: decode response: invalid type: string, expected a sequence at line 1 column 697".to_owned(),
         );
         assert_eq!(
             super::song_prompt_retryable_reason(&error),
-            Some(openplotva_llm::retry::FailureReason::ProviderProtocolError)
+            Some(openplotva_llm::retry::FailureReason::ModelOutputRejected)
         );
     }
 
