@@ -10,7 +10,7 @@ use openplotva_dialog::{
     DialogToolbox, DrawRequest, HistorySearchRequest, HistorySummaryRequest, ROLE_MODEL, ROLE_USER,
     RatesRequest, SongRequest, TOOL_RESULT_STATUS_EXECUTED, TOOL_RESULT_STATUS_OK,
     TOOL_RESULT_STATUS_QUEUED, ToolError, ToolResult, ToolSideEffect, ToolboxFuture, VideoRequest,
-    VisionRequest,
+    VisionRequest, YouTubeRequest,
 };
 use openplotva_llm::ChatProviderHandle;
 use openplotva_server::{
@@ -731,8 +731,12 @@ impl DialogToolbox for RuntimeVirtualSafeToolbox {
         self.inner.crawl_url(url)
     }
 
-    fn youtube_summary<'a>(&'a self, video: String) -> ToolboxFuture<'a> {
-        self.inner.youtube_summary(video)
+    fn youtube_summary<'a>(&'a self, req: YouTubeRequest) -> ToolboxFuture<'a> {
+        self.inner.youtube_summary(req)
+    }
+
+    fn youtube_search<'a>(&'a self, query: String) -> ToolboxFuture<'a> {
+        self.inner.youtube_search(query)
     }
 
     fn queue_status<'a>(&'a self, user_id: i64) -> ToolboxFuture<'a> {

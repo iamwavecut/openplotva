@@ -104,6 +104,8 @@ pub mod video_jobs;
 pub mod virtual_messages;
 pub mod vision;
 pub mod youtube;
+pub mod youtube_farm;
+pub mod youtube_watch;
 
 pub use runtime_dispatcher::{
     DISPATCH_FAILURE_CLASS_CHAT_RATE_LIMITED, DISPATCH_FAILURE_CLASS_MISSING_METHOD,
@@ -3150,6 +3152,25 @@ async fn start_runtime_workers(
             "rolling 60-minute digest; new messages hourly, intermediate updates edited",
         ));
     }
+    let youtube_farm = youtube_farm::YouTubeFarmClient::new(&config.llm.discovery.base_url)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "YouTube tools unavailable");
+            None
+        });
+    if let Some(farm) = youtube_farm.clone()
+        && !config.admins.admin_ids.is_empty()
+    {
+        worker_registry.register(
+            "youtube-watch",
+            RuntimeWorkerPhase::Processor,
+            tokio::spawn(youtube_watch::run_until(
+                farm,
+                Arc::clone(&dispatcher_queue),
+                config.admins.admin_ids.clone(),
+                worker_stops.subscribe(RuntimeWorkerPhase::Processor),
+            )),
+        );
+    }
     dispatcher_inspector.set_queue(Arc::clone(&dispatcher_queue));
     let restore_report = dispatcher_persistence
         .load_into_queue(&dispatcher_queue)
@@ -3856,26 +3877,24 @@ async fn start_runtime_workers(
         "history_summary",
         "Chat history summary dialog tool wired to Postgres history store and routed provider",
     ));
-    let youtube_summarizer = match youtube::GeminiYouTubeSummarizer::from_app_config(config) {
-        Some(transcript) => {
-            readiness_checks.push(ReadinessCheck::ok(
-                "youtube_summary",
-                "YouTube transcript fetcher and routed provider summary tool wired",
-            ));
-            Some(Arc::new(youtube::RoutedYouTubeSummarizer::new(
-                transcript,
-                attempt_walker.clone(),
-                config,
-            )) as Arc<dyn dialog_tools::YouTubeSummarizer>)
-        }
-        None => {
-            readiness_checks.push(ReadinessCheck::skipped(
-                "youtube_summary",
-                "YouTube summary dialog tool unavailable: Google AI key is not configured",
-            ));
-            None
-        }
-    };
+    let youtube_summarizer = youtube_farm.clone().map(|farm| {
+        Arc::new(youtube::RoutedYouTubeSummarizer::new(
+            farm,
+            attempt_walker.clone(),
+            config,
+        )) as Arc<dyn dialog_tools::YouTubeSummarizer>
+    });
+    readiness_checks.push(if youtube_summarizer.is_some() {
+        ReadinessCheck::ok(
+            "youtube_summary",
+            "YouTube tools wired to the farm's youtube-api through Discovery",
+        )
+    } else {
+        ReadinessCheck::skipped(
+            "youtube_summary",
+            "YouTube tools unavailable: DISCOVERY_BASE_URL is not configured",
+        )
+    });
     let serper_client = match serper::SerperClient::from_app_config(config) {
         Ok(Some(client)) => {
             readiness_checks.push(ReadinessCheck::ok(

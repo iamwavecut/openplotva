@@ -380,6 +380,14 @@ pub struct HistorySummaryRequest {
     pub scope: String,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct YouTubeRequest {
+    /// YouTube URL or video ID.
+    pub video: String,
+    /// Also fetch the top viewer comments.
+    pub comments: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct HistorySearchRequest {
     /// Tool context.
@@ -471,8 +479,13 @@ pub trait DialogToolbox: Send + Sync {
     }
 
     /// YouTube summary tool.
-    fn youtube_summary<'a>(&'a self, _video: String) -> ToolboxFuture<'a> {
+    fn youtube_summary<'a>(&'a self, _req: YouTubeRequest) -> ToolboxFuture<'a> {
         unsupported_tool_future(STEP_YOUTUBE_SUMMARY)
+    }
+
+    /// YouTube search tool.
+    fn youtube_search<'a>(&'a self, _query: String) -> ToolboxFuture<'a> {
+        unsupported_tool_future(STEP_YOUTUBE_SEARCH)
     }
 
     /// Queue status tool.
@@ -520,6 +533,7 @@ pub const STEP_CURRENCY_RATES: &str = "currency_rates";
 pub const STEP_WEB_SEARCH: &str = "web_search";
 pub const STEP_CRAWL_URL: &str = "crawl_url";
 pub const STEP_YOUTUBE_SUMMARY: &str = "youtube_summary";
+pub const STEP_YOUTUBE_SEARCH: &str = "youtube_search";
 pub const STEP_QUEUE_STATUS: &str = "queue_status";
 pub const STEP_CANCEL_DRAWING: &str = "cancel_drawing";
 pub const STEP_TRANSLATE_TEXT: &str = "translate_text";
@@ -550,6 +564,7 @@ const ALL_STEPS: &[&str] = &[
     STEP_WEB_SEARCH,
     STEP_CRAWL_URL,
     STEP_YOUTUBE_SUMMARY,
+    STEP_YOUTUBE_SEARCH,
     STEP_QUEUE_STATUS,
     STEP_CANCEL_DRAWING,
     STEP_TRANSLATE_TEXT,
@@ -587,6 +602,7 @@ const INLINE_TOOL_ARG_KEYS: &[&str] = &[
     "query",
     "url",
     "video",
+    "comments",
     "pairs",
     "text",
     "target_lang",
@@ -818,10 +834,23 @@ const MEMORY_SEARCH_ARGS: &[ToolArgSpec] = &[
     },
 ];
 
-const YOUTUBE_SUMMARY_ARGS: &[ToolArgSpec] = &[ToolArgSpec {
-    name: "video",
+const YOUTUBE_SUMMARY_ARGS: &[ToolArgSpec] = &[
+    ToolArgSpec {
+        name: "video",
+        required: true,
+        description: "YouTube URL or video ID.",
+    },
+    ToolArgSpec {
+        name: "comments",
+        required: false,
+        description: "true only when the user asks what viewers write under the video. Adds the top comments.",
+    },
+];
+
+const YOUTUBE_SEARCH_ARGS: &[ToolArgSpec] = &[ToolArgSpec {
+    name: "query",
     required: true,
-    description: "YouTube URL or video ID.",
+    description: "What to look for on YouTube, in the language the videos should be in.",
 }];
 
 const TRANSLATE_TEXT_ARGS: &[ToolArgSpec] = &[
@@ -1082,11 +1111,19 @@ const ALTERNATIVE_DIALOG_TOOL_CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         name: STEP_YOUTUBE_SUMMARY,
-        summary: "Fetch a YouTube transcript and summary.",
-        when_to_use: "Use when the latest user message asks to summarize, explain, or review a YouTube video.",
-        result: "Returns a transcript-based summary or transcript text.",
+        summary: "Read a YouTube video: its details, summary and transcript.",
+        when_to_use: "Use when the latest user message asks about a YouTube video: what it says, who made it, when it came out, how long or popular it is, its chapters or comments. Use it instead of crawl_url for YouTube links.",
+        result: "Returns info (title, channel, date, duration, counts, description, chapters), a summary with timecodes and the transcript. notes name what is missing or incomplete.",
         continuation: ToolContinuation::RequiresFollowup,
         args: YOUTUBE_SUMMARY_ARGS,
+    },
+    ToolSpec {
+        name: STEP_YOUTUBE_SEARCH,
+        summary: "Search YouTube for videos.",
+        when_to_use: "Use when the latest user message asks to find a video, or names a video without a link. To tell what a found video says, call youtube_summary with its url.",
+        result: "Returns up to 5 videos with title, channel, duration and url. Give the user the links exactly as returned.",
+        continuation: ToolContinuation::RequiresFollowup,
+        args: YOUTUBE_SEARCH_ARGS,
     },
     ToolSpec {
         name: STEP_QUEUE_STATUS,
@@ -1446,7 +1483,7 @@ fn tool_argument_schema(arg: &ToolArgSpec) -> Value {
         "author_id" | "card_id" | "job_id" | "message_id" => {
             schema.insert("type".into(), json!("integer"));
         }
-        "final_reply" | "gift" => {
+        "final_reply" | "gift" | "comments" => {
             schema.insert("type".into(), json!("boolean"));
         }
         "file_ids" => {
@@ -2799,6 +2836,9 @@ pub struct ToolStep {
     /// YouTube URL or ID.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub video: String,
+    /// Whether to read the top comments of a YouTube video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments: bool,
     /// Optional requested currency/market pairs.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pairs: String,
@@ -4373,7 +4413,9 @@ fn primary_tool_arg_key(step: &str) -> Option<&'static str> {
         STEP_GENERATE_SONG => Some("topic"),
         STEP_MAKE_VIDEO | STEP_MAKE_MOVIE => Some("prompt"),
         STEP_UNDERSTAND_MEDIA | LEGACY_STEP_VISION_IMAGE => Some("file_id"),
-        STEP_WEB_SEARCH | STEP_HISTORY_SEARCH | STEP_MEMORY_SEARCH => Some("query"),
+        STEP_WEB_SEARCH | STEP_YOUTUBE_SEARCH | STEP_HISTORY_SEARCH | STEP_MEMORY_SEARCH => {
+            Some("query")
+        }
         STEP_CRAWL_URL => Some("url"),
         STEP_YOUTUBE_SUMMARY => Some("video"),
         STEP_TRANSLATE_TEXT | STEP_SEND_MESSAGE => Some("text"),
@@ -5319,6 +5361,9 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
     }
     if let Some(value) = lookup("video") {
         step.video = value;
+    }
+    if let Some(value) = lookup("comments") {
+        step.comments = value == "true";
     }
     if let Some(value) = lookup("pairs") {
         step.pairs = value;
@@ -6501,6 +6546,7 @@ mod tests {
                 STEP_HISTORY_SEARCH,
                 STEP_MEMORY_SEARCH,
                 STEP_YOUTUBE_SUMMARY,
+                STEP_YOUTUBE_SEARCH,
                 STEP_QUEUE_STATUS,
                 STEP_CANCEL_DRAWING,
                 STEP_TRANSLATE_TEXT,
