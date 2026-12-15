@@ -1,6 +1,6 @@
 //! Dialog tools scoped to the authenticated requester and current chat.
 use openplotva_dialog::{
-    DialogToolbox, ToolContext, ToolResult, ToolStep, ToolboxFuture, sanitize_tool_text,
+    DialogToolbox, ToolContext, ToolError, ToolResult, ToolStep, ToolboxFuture, sanitize_tool_text,
     verbatim_draw_caption,
 };
 use openplotva_memory::{CardInput, ObservationScope, RetrievalScope};
@@ -44,10 +44,11 @@ impl DialogToolbox for AgentContextTools {
             match step.step.as_str() {
                 "draw_api" => {
                     if !self.admin_ids.contains(&ctx.user_id) {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::permanent(
                             "draw_api_owner_only",
-                            "The direct Draw API is reserved for the bot owner. Use draw_image if this user asked for a picture.",
-                        ));
+                            "draw_api works only for the bot owner, and this request came from another user.",
+                            "Call draw_image if this user asked for a picture.",
+                        )));
                     }
                     let result = self
                         .direct_draw
@@ -66,12 +67,7 @@ impl DialogToolbox for AgentContextTools {
                     Ok(if result.sent {
                         ok(json!({"delivered":true}))
                     } else {
-                        ToolResult::failed(
-                            "draw_api_failed",
-                            result
-                                .error
-                                .unwrap_or_else(|| "Image was not delivered".into()),
-                        )
+                        draw_api_failure(result.error.as_deref().unwrap_or("no reason given"))
                     })
                 }
 
@@ -83,17 +79,25 @@ impl DialogToolbox for AgentContextTools {
                     Ok(vip) => Ok(ok(
                         json!({"user_id":ctx.user_id, "status":"verified", "vip":vip, "entitlements":{"generate_song":vip,"edit_image":vip,"draw_image":true,"make_video":true,"make_movie":true,"video_with_sound":vip},"subject_to_chat_policy_and_rate_limits":true}),
                     )),
-                    Err(_) => Ok(ToolResult::failed(
-                        "status_unknown",
-                        "VIP verification is unavailable. Do not treat this as a confirmed non-VIP status.",
-                    )),
+                    Err(error) => {
+                        tracing::warn!(%error, "VIP status check failed");
+                        Ok(ToolResult::failed(ToolError::permanent(
+                            "status_unknown",
+                            "The bot could not check the subscription now: a service on the bot's side failed. This does not mean that the user has no VIP.",
+                            "Do not say that the user has no VIP. Say that the status cannot be checked now. You can still call the generation tools: they check access themselves.",
+                        )))
+                    }
                 },
                 "get_messages" | "history_search" => {
                     if step.message_ids.len() > 20 {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::retryable(
                             "too_many_ids",
-                            "Read at most 20 messages per call",
-                        ));
+                            format!(
+                                "Nothing was read: {} message IDs were given, and one call reads at most 20.",
+                                step.message_ids.len()
+                            ),
+                            "Call the tool again with the 20 most relevant IDs, then read the rest in another call if you still need them.",
+                        )));
                     }
                     let messages = self
                         .history
@@ -127,10 +131,11 @@ impl DialogToolbox for AgentContextTools {
                 "memory_search" => {
                     let cards = if step.memory_scope == "self_global" {
                         if ctx.chat_id != ctx.user_id {
-                            return Ok(ToolResult::failed(
+                            return Ok(ToolResult::failed(ToolError::retryable(
                                 "scope_denied",
-                                "Global recall is available only in your private chat",
-                            ));
+                                "Nothing was read: memory from all chats (self_global) opens only in the user's private chat with the bot, and this is a group.",
+                                "Call memory_search again without memory_scope to search the memory of this chat. If the user needs the global memory, tell them to ask in a private chat with the bot.",
+                            )));
                         }
                         self.memory.agent_own_memory(ctx.user_id).await?
                     } else {
@@ -158,17 +163,33 @@ impl DialogToolbox for AgentContextTools {
                     if !matches!(step.memory_scope.as_str(), "self" | "chat" | "self_global")
                         || (global && (ctx.chat_id != ctx.user_id || step.action != "forget"))
                     {
-                        return Ok(ToolResult::failed(
-                            "scope_denied",
-                            "Use self or chat. Global forgetting requires an explicit request in the requester's private chat.",
-                        ));
+                        return Ok(ToolResult::failed(if global {
+                            ToolError::permanent(
+                                "scope_denied",
+                                "Nothing was changed: self_global can only be forgotten, and only in the user's private chat with the bot.",
+                                "Use the scope self or chat for a fact of this chat. To erase the memory from all chats, tell the user to ask for it in a private chat with the bot.",
+                            )
+                        } else {
+                            ToolError::retryable(
+                                "scope_denied",
+                                format!(
+                                    "Nothing was changed: memory_scope {:?} does not exist.",
+                                    step.memory_scope
+                                ),
+                                "Call memory_manage again with memory_scope self for a fact about the user or chat for a fact about this chat.",
+                            )
+                        }));
                     }
                     let text = step.text.trim();
                     if step.action != "forget" && (text.is_empty() || text.chars().count() > 2000) {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::retryable(
                             "invalid_fact",
-                            "Supply a fact of 1 to 2000 characters",
-                        ));
+                            format!(
+                                "Nothing was saved: text has {} characters, and a fact takes 1 to 2000.",
+                                text.chars().count()
+                            ),
+                            "Call memory_manage again with the fact written in text as one short sentence.",
+                        )));
                     }
                     if step.action == "remember" {
                         let personal = step.memory_scope == "self";
@@ -201,10 +222,14 @@ impl DialogToolbox for AgentContextTools {
                         return Ok(ok(json!({"card_ids":ids})));
                     }
                     if !matches!(step.action.as_str(), "update" | "forget") {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::retryable(
                             "invalid_action",
-                            "Use remember, update, or forget",
-                        ));
+                            format!(
+                                "Nothing was changed: action {:?} does not exist.",
+                                step.action
+                            ),
+                            "Call memory_manage again with action remember, update or forget.",
+                        )));
                     }
                     let count = self
                         .memory
@@ -217,16 +242,41 @@ impl DialogToolbox for AgentContextTools {
                         )
                         .await?;
                     if count == 0 {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::retryable(
                             "not_found_or_denied",
-                            "No permitted active memory card matches this request",
-                        ));
+                            format!(
+                                "Nothing was changed: this user has no active memory card with card_id {} in the scope {}. The number is wrong, the fact is already erased, or it belongs to another user.",
+                                step.card_id, step.memory_scope
+                            ),
+                            "Find the card with memory_search and call memory_manage again with its id and scope. If the search does not show it, tell the user that there is no such fact in memory or that it is not theirs to change.",
+                        )));
                     }
                     Ok(ok(json!({"changed":count})))
                 }
-                _ => Ok(ToolResult::failed("unknown_tool", "Unknown context tool")),
+                name => Ok(ToolResult::failed(ToolError::permanent(
+                    "unknown_tool",
+                    format!("The bot has no tool called {name:?}."),
+                    "Use one of the tools listed in this request, or answer without a tool.",
+                ))),
             }
         })
+    }
+}
+
+fn draw_api_failure(error: &str) -> ToolResult {
+    const CODE: &str = "draw_api_failed";
+    match error {
+        "rate limited" => ToolResult::failed(ToolError::permanent(
+            CODE,
+            "The picture was not sent: Telegram limits how often the bot writes to this chat, and the limit is used up for now.",
+            "Tell the user this cause and suggest asking again in a minute.",
+        )),
+        "forbidden" => ToolResult::failed(ToolError::permanent(
+            CODE,
+            "The picture was not sent: Telegram does not let the bot send pictures to this chat.",
+            "Tell the user that a chat admin has to allow the bot to send media.",
+        )),
+        error => crate::tool_errors::internal_fault(CODE, "The picture was not drawn", &error),
     }
 }
 
@@ -282,7 +332,7 @@ impl MediaFailureExplainer {
             "Original request, for context only: {}",
             input.message.text
         ));
-        let notice_task = "Briefly report the delivery problem stated above. Preserve the distinction between failed and partial delivery. Do not invent a cause or claim that the bot cannot generate music or images. Do not perform the original request, write lyrics, provide a text substitute, or restart generation. Write in the language of the original request quoted above, in your usual voice.";
+        let notice_task = "Briefly report the delivery problem stated above, with the cause it names in plain words. Preserve the distinction between failed and partial delivery. Do not add another cause or claim that the bot cannot generate music or images. Do not perform the original request, write lyrics, provide a text substitute, or restart generation. Write in the language of the original request quoted above, in your usual voice.";
         input.message.text = notice_task.to_owned();
         input.message.normalized = notice_task.to_owned();
         input.message.original_text = notice_task.to_owned();

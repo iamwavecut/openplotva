@@ -50,6 +50,16 @@ pub enum YouTubeSummaryError {
     InvalidVideoIdentifier,
     #[error("no transcript found for languages [ru en]")]
     NoTranscriptForLanguages,
+    /// YouTube plays the video but lists no caption tracks.
+    #[error("playerCaptionsTracklistRenderer not found")]
+    NoCaptions,
+    /// YouTube shows the video only to a signed-in viewer; `bot_check` is its check that the
+    /// request does not come from a program.
+    #[error("YouTube requires a sign-in (bot check: {bot_check})")]
+    SignInRequired { bot_check: bool },
+    /// YouTube does not play the video; `reason` is its own explanation.
+    #[error("YouTube does not play the video: {reason}")]
+    Unplayable { reason: String },
     /// YouTube did not expose caption data.
     #[error("{0}")]
     Transcript(String),
@@ -846,6 +856,16 @@ fn consent_cookie_from_html(body: &str) -> Option<String> {
 struct InnertubePlayerResponse {
     #[serde(default)]
     captions: InnertubeCaptions,
+    #[serde(default)]
+    playability_status: PlayabilityStatus,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PlayabilityStatus {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -898,9 +918,7 @@ fn select_caption_tracks(
         .player_captions_tracklist_renderer
         .caption_tracks;
     if all.is_empty() {
-        return Err(YouTubeSummaryError::Transcript(
-            "playerCaptionsTracklistRenderer not found".to_owned(),
-        ));
+        return Err(missing_captions_error(&player.playability_status));
     }
     let mut selected = Vec::new();
     for language in languages {
@@ -914,6 +932,18 @@ fn select_caption_tracks(
         return Err(YouTubeSummaryError::NoTranscriptForLanguages);
     }
     Ok(selected)
+}
+
+fn missing_captions_error(playability: &PlayabilityStatus) -> YouTubeSummaryError {
+    match playability.status.as_str() {
+        "" | "OK" => YouTubeSummaryError::NoCaptions,
+        "LOGIN_REQUIRED" => YouTubeSummaryError::SignInRequired {
+            bot_check: playability.reason.to_ascii_lowercase().contains("bot"),
+        },
+        _ => YouTubeSummaryError::Unplayable {
+            reason: playability.reason.trim().to_owned(),
+        },
+    }
 }
 
 fn validated_caption_url(base_url: &str) -> Result<String, YouTubeSummaryError> {
@@ -1682,6 +1712,37 @@ mod tests {
             parse_youtube_video_id("https://example.test/dQw4w9WgXcQ"),
             None
         );
+    }
+
+    #[test]
+    fn a_player_without_captions_tells_why() {
+        let why = |player: serde_json::Value| {
+            let player: InnertubePlayerResponse =
+                serde_json::from_value(player).expect("player response");
+            select_caption_tracks(&player, &["ru", "en"]).expect_err("no captions")
+        };
+        assert!(matches!(
+            why(json!({"playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you’re not a bot",
+            }})),
+            YouTubeSummaryError::SignInRequired { bot_check: true }
+        ));
+        assert!(matches!(
+            why(json!({"playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm your age",
+            }})),
+            YouTubeSummaryError::SignInRequired { bot_check: false }
+        ));
+        assert!(matches!(
+            why(json!({"playabilityStatus": {"status": "ERROR", "reason": "Video unavailable"}})),
+            YouTubeSummaryError::Unplayable { reason } if reason == "Video unavailable"
+        ));
+        assert!(matches!(
+            why(json!({"playabilityStatus": {"status": "OK"}})),
+            YouTubeSummaryError::NoCaptions
+        ));
     }
 
     #[test]

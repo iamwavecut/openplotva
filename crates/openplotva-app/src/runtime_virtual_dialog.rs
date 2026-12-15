@@ -9,7 +9,7 @@ use openplotva_core::{ChatMessageMeta, ChatState, SENDER_TYPE_USER, ToolCall, Us
 use openplotva_dialog::{
     DialogToolbox, DrawRequest, HistorySearchRequest, HistorySummaryRequest, ROLE_MODEL, ROLE_USER,
     RatesRequest, SongRequest, TOOL_RESULT_STATUS_EXECUTED, TOOL_RESULT_STATUS_OK,
-    TOOL_RESULT_STATUS_QUEUED, ToolResult, ToolSideEffect, ToolboxFuture, VideoRequest,
+    TOOL_RESULT_STATUS_QUEUED, ToolError, ToolResult, ToolSideEffect, ToolboxFuture, VideoRequest,
     VisionRequest,
 };
 use openplotva_llm::ChatProviderHandle;
@@ -599,10 +599,11 @@ impl DialogToolbox for RuntimeVirtualSafeToolbox {
                     });
                 }
                 if !matches!(step.memory_scope.as_str(), "self" | "chat") {
-                    return Ok(ToolResult::failed(
+                    return Ok(ToolResult::failed(ToolError::retryable(
                         "scope_denied",
-                        "SAFE memory supports self and chat scopes",
-                    ));
+                        "Nothing was changed: the test memory has only the scopes self and chat.",
+                        "Call memory_manage again with memory_scope self or chat.",
+                    )));
                 }
                 let data = match step.action.as_str() {
                     "remember" => {
@@ -621,10 +622,11 @@ impl DialogToolbox for RuntimeVirtualSafeToolbox {
                                 && card["id"] == step.card_id
                                 && card["scope"] == step.memory_scope
                         }) else {
-                            return Ok(ToolResult::failed(
+                            return Ok(ToolResult::failed(ToolError::retryable(
                                 "not_found_or_denied",
-                                "No permitted card",
-                            ));
+                                "Nothing was changed: there is no card with this card_id in this scope.",
+                                "Find the card with memory_search and call memory_manage again with its id and scope.",
+                            )));
                         };
                         if step.action == "forget" {
                             cards.remove(index);
@@ -634,10 +636,11 @@ impl DialogToolbox for RuntimeVirtualSafeToolbox {
                         json!({"changed":1,"tool_mode":"SAFE"})
                     }
                     _ => {
-                        return Ok(ToolResult::failed(
+                        return Ok(ToolResult::failed(ToolError::retryable(
                             "invalid_action",
-                            "Use remember, update or forget",
-                        ));
+                            "Nothing was changed: this action does not exist.",
+                            "Call memory_manage again with action remember, update or forget.",
+                        )));
                     }
                 };
                 return Ok(ToolResult {

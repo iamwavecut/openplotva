@@ -108,6 +108,9 @@ const AIFARM_DRAW_API_MAX_POLL_RETRY_DELAY: StdDuration = StdDuration::from_secs
 pub const MEDIA_JOB_TELEGRAM_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 pub const STICKER_DOWN_FILE_ID: &str =
     "CAACAgIAAxkBAAEeROBkDjnz1i3WxxyNLBgWA_IKyjxbnQACuioAAqPicEh1C96_WINTHS8E";
+/// Event on a job the safety filter blocked: the requester already got the exact reason.
+pub const IMAGE_SAFETY_BLOCKED_STAGE: &str = "image_safety_blocked";
+
 pub const NSFW_BLOCKED_MESSAGE_TEXT: &str = "Ваш запрос заблокирован, так как содержит неприемлемый контент. Попробуйте переформулировать запрос.";
 /// Loader pictures uploaded by this bot; each placeholder frame shows a random one.
 pub const IMAGE_PLACEHOLDER_FILE_IDS: [&str; 9] = [
@@ -4101,14 +4104,17 @@ where
             report.error = report.error.or(execution.error);
             report
         }
-        ImageGenJobExecutionOutcome::SafetyBlocked => finalize_completed(
-            queue,
-            work.id,
-            queue_name,
-            ImageGenQueuePollOutcome::SafetyBlocked,
-            activity,
-            options.now,
-        ),
+        ImageGenJobExecutionOutcome::SafetyBlocked => {
+            record_safety_block(queue, work.id, options.now);
+            finalize_completed(
+                queue,
+                work.id,
+                queue_name,
+                ImageGenQueuePollOutcome::SafetyBlocked,
+                activity,
+                options.now,
+            )
+        }
         ImageGenJobExecutionOutcome::Cancelled => ImageGenQueuePollReport {
             queue_name: queue_name.to_owned(),
             job_id: Some(work.id),
@@ -4371,14 +4377,17 @@ where
                 options.now,
             )
         }
-        ImageEditJobExecutionOutcome::SafetyBlocked => finalize_image_edit_completed(
-            queue,
-            work.id,
-            queue_name,
-            ImageEditQueuePollOutcome::SafetyBlocked,
-            activity,
-            options.now,
-        ),
+        ImageEditJobExecutionOutcome::SafetyBlocked => {
+            record_safety_block(queue, work.id, options.now);
+            finalize_image_edit_completed(
+                queue,
+                work.id,
+                queue_name,
+                ImageEditQueuePollOutcome::SafetyBlocked,
+                activity,
+                options.now,
+            )
+        }
         ImageEditJobExecutionOutcome::Cancelled => ImageEditQueuePollReport {
             queue_name: queue_name.to_owned(),
             job_id: Some(work.id),
@@ -4682,6 +4691,19 @@ fn video_poll_report(queue_name: &str, poll: VideoQueuePoll) -> ImageGenQueuePol
         error,
         activity: TelegramActivitySnapshot::default(),
     }
+}
+
+fn record_safety_block(queue: &InMemoryTaskQueue, job_id: i64, now: OffsetDateTime) {
+    let _ = queue.append_job_event(
+        job_id,
+        TaskQueueJobEvent {
+            level: "info".to_owned(),
+            stage: IMAGE_SAFETY_BLOCKED_STAGE.to_owned(),
+            message: "the safety filter blocked the image request".to_owned(),
+            ..TaskQueueJobEvent::default()
+        },
+        now,
+    );
 }
 
 fn finalize_completed(
@@ -9550,6 +9572,29 @@ mod tests {
             .expect("retry a hung status request within the inference budget");
         assert_eq!(result.urls, vec!["https://img.test/recovered.png"]);
         assert!(started.elapsed() < AIFARM_DRAW_API_POLL_TIMEOUT + StdDuration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_safety_block_stays_visible_in_the_finished_job() {
+        let now = OffsetDateTime::from_unix_timestamp(1_779_193_800).expect("time");
+        let queue = InMemoryTaskQueue::new();
+        let job_id = queue.assign(IMAGE_VIP_QUEUE_NAME, cancel_test_gen_job(now));
+        let effects = EffectsStub::new().with_placeholder_ids(vec![888, 889]);
+        let report = run_image_gen_queue_once(
+            &queue,
+            IMAGE_VIP_QUEUE_NAME,
+            &GeneratorStub::forbidden(),
+            &effects,
+            "vip-worker",
+            now,
+        )
+        .await;
+
+        assert_eq!(report.outcome, ImageGenQueuePollOutcome::SafetyBlocked);
+        let record = queue.record(job_id).expect("job");
+        assert_eq!(record.status, JobStatus::Completed);
+        assert_eq!(record.result_message_id, None);
+        assert_eq!(record.events[0].stage, IMAGE_SAFETY_BLOCKED_STAGE);
     }
 
     #[tokio::test]

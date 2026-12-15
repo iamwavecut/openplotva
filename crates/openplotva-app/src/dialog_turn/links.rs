@@ -226,7 +226,13 @@ mod tests {
             data: Some(json!({"query":"https://query.test", "results":json!({"organic":[{"link":"https://tool.test/page"}]}).to_string()})),
             ..ToolResult::default()
         });
-        links.record_tool_result(&ToolResult::failed("unavailable", "https://failed.test"));
+        links.record_tool_result(&ToolResult::failed(
+            openplotva_dialog::ToolError::permanent(
+                "unavailable",
+                "https://failed.test",
+                "Tell the user.",
+            ),
+        ));
         assert_eq!(
             links.prepare_response(r#"<a href="https://tool.test/page">page</a> <a href="https://tool.test/details">details</a> <a href="https://query.test">query</a> <a href="https://failed.test">failed</a>"#),
             r#"<a href="https://tool.test/page">page</a> <a href="https://tool.test/details">details</a> query failed"#,

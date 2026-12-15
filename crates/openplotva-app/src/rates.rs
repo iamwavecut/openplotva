@@ -14,9 +14,8 @@ use carapax::types::{
     UpdateType as TelegramUpdateType, User as TelegramUser,
 };
 use openplotva_dialog::{
-    TOOL_RESULT_STATUS_EXECUTED, TOOL_RESULT_STATUS_FAILED, TOOL_RESULT_STATUS_NOOP,
-    TOOL_RESULT_STATUS_OK, TOOL_RESULT_STATUS_QUEUED, ToolContext, ToolError, ToolResult,
-    ToolSideEffect,
+    TOOL_RESULT_STATUS_EXECUTED, TOOL_RESULT_STATUS_NOOP, TOOL_RESULT_STATUS_OK,
+    TOOL_RESULT_STATUS_QUEUED, ToolContext, ToolError, ToolResult, ToolSideEffect,
 };
 use openplotva_telegram::{ChatRef, ReplyMessageRef, TELEGRAM_PARSE_MODE_HTML, TextMessageRequest};
 use rand::RngExt;
@@ -140,32 +139,38 @@ impl MarketRatesClient {
         for unknown in selection.unknown {
             snapshot.errors.push(RatesFetchProblem {
                 label: unknown,
-                message: "unknown rate alias".to_owned(),
+                message: UNKNOWN_RATE.to_owned(),
             });
         }
         for pair in selection.pairs {
             match self.fetch_cbr_pair_quote(&pair).await {
                 Ok(row) => snapshot.rows.push(row),
-                Err(error) => snapshot.errors.push(RatesFetchProblem {
-                    label: pair.label(),
-                    message: error.to_string(),
-                }),
+                Err(error) => {
+                    tracing::warn!(%error, pair = pair.label(), "market rate fetch failed");
+                    snapshot.errors.push(RatesFetchProblem {
+                        label: pair.label(),
+                        message: error.cause(),
+                    });
+                }
             }
         }
         for id in selection.ids {
             let Some(instrument) = rate_instrument(&id) else {
                 snapshot.errors.push(RatesFetchProblem {
                     label: id,
-                    message: "unknown rate id".to_owned(),
+                    message: UNKNOWN_RATE.to_owned(),
                 });
                 continue;
             };
             match self.fetch_instrument(instrument).await {
                 Ok(row) => snapshot.rows.push(row),
-                Err(error) => snapshot.errors.push(RatesFetchProblem {
-                    label: instrument.label.to_owned(),
-                    message: error.to_string(),
-                }),
+                Err(error) => {
+                    tracing::warn!(%error, rate = instrument.label, "market rate fetch failed");
+                    snapshot.errors.push(RatesFetchProblem {
+                        label: instrument.label.to_owned(),
+                        message: error.cause(),
+                    });
+                }
             }
         }
         Ok(snapshot)
@@ -455,6 +460,23 @@ pub enum MarketRatesError {
     /// No cached, refreshed, or fallback value is available.
     #[error("rate not found")]
     RateNotFound,
+}
+
+/// A symbol the request names and the bot has no source for.
+const UNKNOWN_RATE: &str = "the bot has no source for this symbol";
+
+impl MarketRatesError {
+    /// The cause for the dialog, without the source's address.
+    fn cause(&self) -> String {
+        match self {
+            Self::HttpStatus(status) => {
+                format!("the rate source answered with an error (HTTP {status})")
+            }
+            Self::Request(_) | Self::HttpClient(_) => "the rate source did not answer".to_owned(),
+            Self::Source(_) | Self::Decode(_) => "the rate source sent no usable data".to_owned(),
+            Self::RateNotFound => "the rate source has no value for it now".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1687,7 +1709,7 @@ where
     Fetcher: RatesFetcher + Sync,
 {
     let Some(fetcher) = fetcher else {
-        return ToolResult::failed("currency_rates_unavailable", "rates service unavailable");
+        return crate::tool_errors::unavailable("currency_rates_unavailable", "Live rates");
     };
 
     let snapshot = fetch_dialog_rates(fetcher, parse_rates_selection(pairs)).await;
@@ -1725,7 +1747,7 @@ where
     Dispatcher: RatesSideEffectDispatcher + Sync,
 {
     let Some(fetcher) = fetcher else {
-        return ToolResult::failed("currency_rates_unavailable", "rates service unavailable");
+        return crate::tool_errors::unavailable("currency_rates_unavailable", "Live rates");
     };
 
     let snapshot = fetch_dialog_rates(fetcher, parse_rates_selection(pairs)).await;
@@ -1824,17 +1846,23 @@ pub fn dialog_rates_tool_context(meta: &ToolContext) -> RatesToolInvocationConte
 
 #[must_use]
 pub fn dialog_rates_failure_result(errors: &[String]) -> ToolResult {
+    let reason = format!("No rate was received. {}.", errors.join("; "));
+    let error = if errors.iter().all(|error| error.ends_with(UNKNOWN_RATE)) {
+        ToolError::retryable(
+            "currency_rates_unknown_symbol",
+            reason,
+            "Call currency_rates again with the usual code, for example USD/RUB, EUR, CNY, BTC, gold or Brent. If the bot has no such rate, look for it with web_search and name the source.",
+        )
+    } else {
+        ToolError::permanent(
+            "currency_rates_failed",
+            reason,
+            "Look for the rate with web_search and name its source and date. If that fails too, tell the user that the rate cannot be checked now; do not give a rate from memory as a current one.",
+        )
+    };
     ToolResult {
-        status: TOOL_RESULT_STATUS_FAILED.to_owned(),
-        message: "rates fetch failed".to_owned(),
-        no_reply: false,
-        side_effect: None,
         data: Some(json!({ "errors": errors })),
-        error: Some(ToolError {
-            code: "currency_rates_failed".to_owned(),
-            reason: errors.join("; "),
-            retryable: true,
-        }),
+        ..ToolResult::failed(error)
     }
 }
 
@@ -1843,17 +1871,14 @@ pub fn dialog_rates_dispatch_failure_result(
     error_text: &str,
     error: &impl fmt::Display,
 ) -> ToolResult {
+    tracing::warn!(%error, "rates table was not sent");
     ToolResult {
-        status: TOOL_RESULT_STATUS_FAILED.to_owned(),
-        message: "rates fetched but side effect dispatch failed".to_owned(),
-        no_reply: false,
-        side_effect: None,
         data: Some(json!({ "rates_text": error_text })),
-        error: Some(ToolError {
-            code: "currency_rates_side_effect_failed".to_owned(),
-            reason: error.to_string(),
-            retryable: true,
-        }),
+        ..ToolResult::failed(ToolError::permanent(
+            "currency_rates_side_effect_failed",
+            "The rates are fresh and are in data.rates_text, but the table with them did not reach the chat.",
+            "Do not call currency_rates again. Give the user the rates from data.rates_text as plain text.",
+        ))
     }
 }
 
@@ -2241,8 +2266,8 @@ mod tests {
 
         let missing = currency_rates_tool(None::<&RatesFetcherStub>, &meta, "").await;
         assert_eq!(
-            missing,
-            ToolResult::failed("currency_rates_unavailable", "rates service unavailable")
+            missing.error.expect("failure").code,
+            "currency_rates_unavailable"
         );
         Ok(())
     }
@@ -2257,20 +2282,26 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result.status, TOOL_RESULT_STATUS_FAILED);
-        assert_eq!(result.message, "rates fetch failed");
+        assert_eq!(result.status, openplotva_dialog::TOOL_RESULT_STATUS_FAILED);
         assert_eq!(
             result.data,
             Some(json!({ "errors": ["₿ BTC/USD: btc down"] }))
         );
-        assert_eq!(
-            result.error,
-            Some(ToolError {
-                code: "currency_rates_failed".to_owned(),
-                reason: "₿ BTC/USD: btc down".to_owned(),
-                retryable: true,
-            })
-        );
+        let error = result.error.expect("failure");
+        assert_eq!(error.code, "currency_rates_failed");
+        assert!(error.reason.contains("₿ BTC/USD: btc down"));
+        assert!(error.next_step.contains("web_search"));
+
+        let unknown = currency_rates_tool(
+            Some(&RatesFetcherStub::successful()),
+            &tool_context(),
+            "dogwifhat",
+        )
+        .await;
+        let error = unknown.error.expect("no rate for an unknown symbol");
+        assert_eq!(error.code, "currency_rates_unknown_symbol");
+        assert!(error.reason.contains("dogwifhat"), "{}", error.reason);
+        assert!(error.retryable, "a corrected symbol can work");
         Ok(())
     }
 
@@ -2899,7 +2930,7 @@ mod tests {
                 for unknown in selection.unknown {
                     snapshot.errors.push(RatesFetchProblem {
                         label: unknown,
-                        message: "unknown rate alias".to_owned(),
+                        message: UNKNOWN_RATE.to_owned(),
                     });
                 }
                 Ok(snapshot)

@@ -94,6 +94,7 @@ pub mod subscription_sync;
 pub mod task_queue;
 pub mod telegram_activity;
 pub mod telegram_outbox;
+mod tool_errors;
 pub mod translate;
 pub mod update_importer;
 pub mod update_materializer;
