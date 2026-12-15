@@ -8,7 +8,9 @@
 use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use openplotva_dialog::{PythonRunRequest, TOOL_RESULT_STATUS_OK, ToolContext, ToolResult};
+use openplotva_dialog::{
+    PythonRunRequest, TOOL_RESULT_STATUS_OK, ToolContext, ToolError, ToolResult,
+};
 use openplotva_sandbox::api::{InputFile, RunRequest, RunResponse, Termination};
 use openplotva_sandbox::client::{SandboxClient, SandboxClientError};
 use openplotva_storage::{PostgresTelegramFileStore, TelegramFileRecord};
@@ -21,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::dialog_messages::DirectDrawApiHistoryStore;
+use crate::{dialog_messages::DirectDrawApiHistoryStore, tool_errors};
 
 /// Largest file Telegram lets a bot download.
 const MAX_INPUT_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -160,17 +162,24 @@ impl PythonSandboxTool {
     pub async fn run(&self, request: PythonRunRequest) -> ToolResult {
         let context = &request.context;
         if context.chat_id == 0 {
-            return ToolResult::failed(
+            return ToolResult::failed(ToolError::permanent(
                 "run_python_unavailable",
-                "This dialog has no chat to run code for.",
-            );
+                "No script ran: this dialog has no chat to run code for.",
+                "Do not call run_python again. Answer without running code.",
+            ));
         }
         let file_ids = unique_values(&request.file_ids);
         if file_ids.len() > MAX_INPUT_FILES {
-            return ToolResult::failed(
+            return ToolResult::failed(ToolError::retryable(
                 "run_python_too_many_files",
-                format!("Pass at most {MAX_INPUT_FILES} file_ids."),
-            );
+                format!(
+                    "No script ran: {} input files were given, and one run takes at most {MAX_INPUT_FILES}.",
+                    file_ids.len()
+                ),
+                format!(
+                    "Call run_python again with at most {MAX_INPUT_FILES} file_ids, or process the files in several runs."
+                ),
+            ));
         }
         let send_files = unique_values(
             &request
@@ -180,13 +189,17 @@ impl PythonSandboxTool {
                 .collect::<Vec<_>>(),
         );
         if send_files.len() > openplotva_dialog::MAX_SEND_FILES {
-            return ToolResult::failed(
+            let limit = openplotva_dialog::MAX_SEND_FILES;
+            return ToolResult::failed(ToolError::retryable(
                 "run_python_too_many_files",
                 format!(
-                    "Pass at most {} send_files.",
-                    openplotva_dialog::MAX_SEND_FILES
+                    "No script ran: send_files names {} files, and one run sends at most {limit}.",
+                    send_files.len()
                 ),
-            );
+                format!(
+                    "Call run_python again with at most {limit} send_files, for example with the files packed into one zip archive."
+                ),
+            ));
         }
         let inputs = match self.fetch_inputs(context, &file_ids).await {
             Ok(inputs) => inputs,
@@ -201,19 +214,24 @@ impl PythonSandboxTool {
         let response = match self.backend.run(&session, &run_request).await {
             Ok(response) => response,
             Err(SandboxClientError::Busy(_)) => {
-                return ToolResult::failed(
+                return ToolResult::failed(ToolError::permanent(
                     "sandbox_busy",
-                    "Every sandbox slot is busy. Ask the user to try again in a minute.",
-                );
+                    "No script ran: other chats use every place in the Python sandbox now.",
+                    "Do not call run_python again in this turn. Ask the user to repeat the request in a minute, and answer without code if that is possible.",
+                ));
             }
             Err(SandboxClientError::Rejected { code, message }) => {
-                return ToolResult::failed("run_python_rejected", format!("{code}: {message}"));
+                return ToolResult::failed(ToolError::retryable(
+                    "run_python_rejected",
+                    format!("No script ran: the sandbox refused the request ({code}): {message}."),
+                    "Correct the arguments and call run_python again.",
+                ));
             }
             Err(error) => {
-                tracing::warn!(%error, chat_id = context.chat_id, "python sandbox call failed");
-                return ToolResult::failed(
+                return tool_errors::internal_fault(
                     "sandbox_unavailable",
-                    "The Python sandbox is unavailable right now.",
+                    "The script did not run in the Python sandbox",
+                    &error,
                 );
             }
         };
@@ -259,7 +277,7 @@ impl PythonSandboxTool {
                 }),
                 Err(error) => report.errors.push(DeliveryError {
                     path: path.clone(),
-                    error: error.to_string(),
+                    error: unreadable_output_cause(&error),
                 }),
             }
         }
@@ -284,23 +302,17 @@ impl PythonSandboxTool {
                 .chat_files
                 .fetch(context, reference)
                 .await
-                .map_err(|error| {
-                    let code = match error {
-                        ChatFileError::NotFound => "run_python_file_not_found",
-                        ChatFileError::TooLarge { .. } => "run_python_file_too_large",
-                        ChatFileError::Failed(_) => "run_python_file_unavailable",
-                    };
-                    Box::new(ToolResult::failed(code, format!("{reference}: {error}")))
-                })?;
+                .map_err(|error| Box::new(input_file_failure(context, reference, &error)))?;
             total_bytes = total_bytes.saturating_add(file.bytes.len() as u64);
             if total_bytes > MAX_INPUT_TOTAL_BYTES {
-                return Err(Box::new(ToolResult::failed(
+                return Err(Box::new(ToolResult::failed(ToolError::retryable(
                     "run_python_file_too_large",
                     format!(
-                        "The input files exceed {} MiB together.",
+                        "No script ran: the input files are larger than {} MB together.",
                         MAX_INPUT_TOTAL_BYTES / 1024 / 1024
                     ),
-                )));
+                    "Call run_python again with fewer file_ids and process the files in several runs.",
+                ))));
             }
             let name = unique_name(input_file_name(&file, index), &mut used_names);
             files.push(InputFile {
@@ -309,6 +321,47 @@ impl PythonSandboxTool {
             });
         }
         Ok(files)
+    }
+}
+
+fn input_file_failure(context: &ToolContext, reference: &str, error: &ChatFileError) -> ToolResult {
+    ToolResult::failed(match error {
+        ChatFileError::NotFound => {
+            tool_errors::media_not_found("run_python_file_not_found", context, reference)
+        }
+        ChatFileError::TooLarge { .. } => input_file_too_large(reference),
+        ChatFileError::Failed(message) if message.contains("file is too big") => {
+            input_file_too_large(reference)
+        }
+        ChatFileError::Failed(message) => {
+            return tool_errors::internal_fault(
+                "run_python_file_unavailable",
+                &format!("No script ran, because the file {reference} was not downloaded"),
+                message,
+            );
+        }
+    })
+}
+
+fn input_file_too_large(reference: &str) -> ToolError {
+    ToolError::permanent(
+        "run_python_file_too_large",
+        format!(
+            "No script ran: the file {reference} is larger than {} MB, and Telegram does not let the bot download such files.",
+            MAX_INPUT_FILE_BYTES / 1024 / 1024
+        ),
+        "Do not call run_python with this file again. Tell the user about the limit, and ask for a smaller file or only the part that matters.",
+    )
+}
+
+fn unreadable_output_cause(error: &SandboxClientError) -> String {
+    match error {
+        SandboxClientError::NotFound { .. } => "the script did not create this file".to_owned(),
+        SandboxClientError::Rejected { message, .. } => message.clone(),
+        error => {
+            tracing::warn!(%error, "sandbox output file was not read");
+            "the sandbox did not give the file back".to_owned()
+        }
     }
 }
 
@@ -493,7 +546,7 @@ fn run_result(response: &RunResponse, inputs: Vec<String>, outcome: DeliveryOutc
     }
     let data = Some(Value::Object(data));
 
-    let (code, reason) = match (response.termination, response.exit_code) {
+    let error = match (response.termination, response.exit_code) {
         (Termination::Exited, Some(0)) if report.errors.is_empty() => {
             let message = if !report.sent.is_empty() {
                 format!(
@@ -515,35 +568,77 @@ fn run_result(response: &RunResponse, inputs: Vec<String>, outcome: DeliveryOutc
                 ..ToolResult::default()
             };
         }
-        (Termination::Exited, Some(0)) => (
+        (Termination::Exited, Some(0)) => ToolError::retryable(
             "run_python_files_not_sent",
-            "The script finished, but some files were not sent; see send_errors.".to_owned(),
+            format!(
+                "The script finished, but the chat did not get {} of its files. {}.",
+                report.errors.len(),
+                report
+                    .errors
+                    .iter()
+                    .map(|failure| format!("{}: {}", failure.path, failure.error))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            "Correct the cause and send the missing files with another run_python call: the files stay in /home for 60 seconds. Do not tell the user that they got a file which is not in data.sent.",
         ),
-        (Termination::Exited, exit_code) => (
-            "python_error",
-            last_error_line(&response.stderr).unwrap_or_else(|| {
+        (Termination::Exited, exit_code) => {
+            let line = last_error_line(&response.stderr).unwrap_or_else(|| {
                 format!(
-                    "The script exited with code {}.",
+                    "exit code {} without a message",
                     exit_code.map_or_else(|| "unknown".to_owned(), |code| code.to_string())
                 )
-            }),
-        ),
-        (Termination::Timeout, _) => (
+            });
+            let next_step = script_correction(&line);
+            ToolError::retryable(
+                "python_error",
+                format!("The script stopped with an error, and no files were sent. {line}"),
+                next_step,
+            )
+        }
+        (Termination::Timeout, _) => ToolError::retryable(
             "python_timeout",
-            "The script hit the time limit and was stopped.".to_owned(),
+            "The script ran longer than 30 seconds and was stopped. No files were sent.",
+            "Make the script faster: less data, fewer frames or iterations, a lower resolution. Then call run_python again. If the job cannot fit into 30 seconds, tell the user so.",
         ),
-        (Termination::Killed, _) => (
+        (Termination::Killed, _) => ToolError::retryable(
             "python_killed",
-            "The script was killed, most likely for exceeding the memory limit.".to_owned(),
+            "The script was killed, most likely because it took more than 256 MB of memory. No files were sent.",
+            "Use less memory: read the data in parts, lower the picture size, close figures. Then call run_python again.",
         ),
-        (Termination::SandboxError, _) => (
+        (Termination::SandboxError, _) => ToolError::permanent(
             "sandbox_error",
-            "The sandbox could not start the script.".to_owned(),
+            "The script did not run: the Python sandbox failed to start it. The script itself can be right.",
+            "Do not call run_python again in this turn. Tell the user that this is a technical fault on the bot's side and that it is worth asking again later.",
         ),
     };
     ToolResult {
         data,
-        ..ToolResult::failed(code, reason)
+        ..ToolResult::failed(error)
+    }
+}
+
+/// How to correct a script, by the last line of its traceback.
+fn script_correction(error_line: &str) -> &'static str {
+    let has = |names: &[&str]| names.iter().any(|name| error_line.contains(name));
+    if has(&[
+        "ModuleNotFoundError",
+        "PackageNotFoundError",
+        "No module named",
+    ]) {
+        "The sandbox has no such package and cannot install one. Rewrite the script with the preinstalled packages and call run_python again."
+    } else if has(&["FileNotFoundError", "No such file or directory"]) {
+        "Use the exact names in data.inputs and data.files. Pass a chat file through file_ids; a file from an earlier run can be gone, so create it again. Then call run_python again."
+    } else if has(&[
+        "URLError",
+        "gaierror",
+        "ConnectionError",
+        "Network is unreachable",
+        "Temporary failure in name resolution",
+    ]) {
+        "Scripts have no network. Get the data with web_search or crawl_url first, put it into the script, and call run_python again."
+    } else {
+        "Find the cause in data.stderr, correct the script and call run_python again with the complete code. If it still fails after two corrections, tell the user what exactly does not work."
     }
 }
 
@@ -638,6 +733,18 @@ fn caption_text(caption: &str) -> String {
     clip_head(caption.trim(), CAPTION_MAX_CHARS).0
 }
 
+fn upload_failure_cause(error: &carapax::api::ExecuteError) -> String {
+    match error {
+        carapax::api::ExecuteError::Response(response) => {
+            format!("Telegram refused the file: {}", response.description())
+        }
+        error => {
+            tracing::warn!(%error, "sandbox output upload failed");
+            "the upload to Telegram broke off".to_owned()
+        }
+    }
+}
+
 /// Telegram-backed chat file source and delivery for the tool.
 #[derive(Clone)]
 pub struct TelegramSandboxIo {
@@ -721,7 +828,7 @@ impl TelegramSandboxIo {
         delivery: &Delivery,
         caption: &str,
     ) -> Result<Vec<carapax::types::Message>, String> {
-        let error = |error: carapax::api::ExecuteError| error.to_string();
+        let error = |error: carapax::api::ExecuteError| upload_failure_cause(&error);
         let build = |error: openplotva_telegram::OutboundBuildError| error.to_string();
         match delivery {
             Delivery::Photos(files) if files.len() == 1 => {
@@ -1323,7 +1430,8 @@ mod tests {
 
         let error = result.error.expect("error");
         assert_eq!(error.code, "python_error");
-        assert_eq!(error.reason, "NameError: name 'x' is not defined");
+        assert!(error.reason.contains("NameError: name 'x' is not defined"));
+        assert!(error.next_step.contains("data.stderr"));
         assert!(delivery.delivered.lock().expect("delivered").is_empty());
         let data = result.data.expect("data");
         assert_eq!(data["send_skipped"], json!(["chart.png"]));

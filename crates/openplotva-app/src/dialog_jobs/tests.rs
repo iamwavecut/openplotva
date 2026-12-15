@@ -3957,7 +3957,13 @@ impl openplotva_dialog::DialogToolbox for SessionToolboxStub {
             .lock()
             .expect("draw result")
             .clone()
-            .unwrap_or_else(|| openplotva_dialog::ToolResult::failed("draw_down", "no drawing"));
+            .unwrap_or_else(|| {
+                openplotva_dialog::ToolResult::failed(openplotva_dialog::ToolError::permanent(
+                    "draw_down",
+                    "no drawing",
+                    "Tell the user.",
+                ))
+            });
         Box::pin(async move { Ok(result) })
     }
 
@@ -3970,7 +3976,13 @@ impl openplotva_dialog::DialogToolbox for SessionToolboxStub {
             .lock()
             .expect("song result")
             .clone()
-            .unwrap_or_else(|| openplotva_dialog::ToolResult::failed("song_down", "no singing"));
+            .unwrap_or_else(|| {
+                openplotva_dialog::ToolResult::failed(openplotva_dialog::ToolError::permanent(
+                    "song_down",
+                    "no singing",
+                    "Tell the user.",
+                ))
+            });
         Box::pin(async move { Ok(result) })
     }
 }
@@ -4876,7 +4888,11 @@ async fn failed_web_search_keeps_final_answer_link_previews_unchanged() -> Resul
     ]);
     let toolbox: Arc<dyn openplotva_dialog::DialogToolbox> =
         Arc::new(SessionToolboxStub::with_web_search_result(
-            openplotva_dialog::ToolResult::failed("search_down", "search unavailable"),
+            openplotva_dialog::ToolResult::failed(openplotva_dialog::ToolError::permanent(
+                "search_down",
+                "search unavailable",
+                "Tell the user.",
+            )),
         ));
     let wiring = session_wiring(toolbox, None);
     let effects = EffectsStub::default();
@@ -5579,8 +5595,11 @@ async fn generation_never_starts_beside_a_failed_media_read() -> Result<(), Box<
         .understand_media_result
         .lock()
         .expect("media result") = Some(openplotva_dialog::ToolResult::failed(
-        "media_ref_not_found",
-        "telegram file not found",
+        openplotva_dialog::ToolError::permanent(
+            "media_ref_not_found",
+            "telegram file not found",
+            "Tell the user.",
+        ),
     ));
     let wiring = session_wiring(Arc::new(toolbox), None);
     let effects = EffectsStub::default();
@@ -6693,7 +6712,7 @@ async fn session_react_to_message_validates_emoji_and_repeats() -> Result<(), Bo
     );
     assert!(transcript_json.contains("emoji_not_allowed"));
     assert!(
-        transcript_json.contains("use one of"),
+        transcript_json.contains("with one of these"),
         "the rejection names the emoji the model may use"
     );
     assert!(transcript_json.contains("already_reacted"));

@@ -154,17 +154,53 @@ pub struct ToolSideEffect {
     pub state: String,
 }
 
+/// Why a tool call failed, written for the model: from it the model picks its next tool call
+/// or tells the user the actual cause.
 #[derive(Clone, Debug, Eq, Deserialize, PartialEq, Serialize)]
 pub struct ToolError {
     /// Stable error code.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code: String,
-    /// Human-readable reason.
+    /// What happened and why, without internal addresses or raw provider text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
-    /// Whether the caller may retry.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// What to do now: how to correct the call, which tool to use instead, what to tell the user.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub next_step: String,
+    /// Whether a corrected call of the same tool can succeed in this turn. The same call again
+    /// always returns the result it already got.
+    #[serde(default)]
     pub retryable: bool,
+}
+
+impl ToolError {
+    /// A call corrected as `next_step` says can succeed.
+    #[must_use]
+    pub fn retryable(
+        code: impl Into<String>,
+        reason: impl Into<String>,
+        next_step: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            reason: reason.into(),
+            next_step: next_step.into(),
+            retryable: true,
+        }
+    }
+
+    /// No call of this tool for the same thing can succeed in this turn.
+    #[must_use]
+    pub fn permanent(
+        code: impl Into<String>,
+        reason: impl Into<String>,
+        next_step: impl Into<String>,
+    ) -> Self {
+        Self {
+            retryable: false,
+            ..Self::retryable(code, reason, next_step)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -191,20 +227,12 @@ pub struct ToolResult {
 
 impl ToolResult {
     #[must_use]
-    pub fn failed(code: impl Into<String>, reason: impl Into<String>) -> Self {
-        let code = code.into();
-        let reason = reason.into();
+    pub fn failed(error: ToolError) -> Self {
         Self {
             status: TOOL_RESULT_STATUS_FAILED.to_owned(),
-            message: reason.clone(),
-            no_reply: false,
-            side_effect: None,
-            data: None,
-            error: Some(ToolError {
-                code,
-                reason,
-                retryable: true,
-            }),
+            message: error.reason.clone(),
+            error: Some(error),
+            ..Self::default()
         }
     }
 }
@@ -4836,6 +4864,28 @@ fn xmlish_balanced_close(body: &str, name: &str) -> Option<usize> {
     None
 }
 
+/// Models also write the list as a Python literal, without quotes, or as escaped JSON.
+fn reference_list(value: &str) -> Vec<String> {
+    serde_json::from_str(value)
+        .ok()
+        .or_else(|| xmlish_reference_list(value))
+        .unwrap_or_else(|| {
+            let value = value.trim();
+            let items = value
+                .strip_prefix('[')
+                .map_or(value, |items| items.strip_suffix(']').unwrap_or(items));
+            items
+                .split(',')
+                .map(|item| {
+                    item.trim_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\\')
+                    })
+                    .to_owned()
+                })
+                .collect()
+        })
+}
+
 fn xmlish_reference_list(body: &str) -> Option<Vec<String>> {
     let mut rest = body.trim();
     let mut values = Vec::new();
@@ -5135,20 +5185,30 @@ fn parse_quoted_xmlish_attr_value(value: &str, quote: u8) -> Option<String> {
     let body = &value[1..];
     if body.trim_start().starts_with(['[', '{']) {
         let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
-        if let Some(Ok(Value::Array(_) | Value::Object(_))) = values.next() {
+        if let Some(Ok(json @ (Value::Array(_) | Value::Object(_)))) = values.next() {
             let end = values.byte_offset();
             let rest = body[end..].trim_start();
+            let references = json
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string));
             if rest.is_empty()
                 || rest.starts_with(char::from(quote))
                 || rest.starts_with(['>', '/', '<'])
+                || (references && starts_with_xmlish_attr(rest))
             {
                 return Some(body[..end].trim().to_owned());
             }
         }
     }
+    let escaped_json = body.starts_with(['[', '{']) && body[1..].trim_start().starts_with('\\');
     for idx in 1..value.len() {
-        if value.as_bytes()[idx] == quote {
-            return Some(unescape_xmlish(value[1..idx].trim()));
+        if value.as_bytes()[idx] == quote && !(escaped_json && value.as_bytes()[idx - 1] == b'\\') {
+            let text = unescape_xmlish(value[1..idx].trim());
+            return Some(if escaped_json {
+                text.replace("\\\"", "\"")
+            } else {
+                text
+            });
         }
     }
     // Recover an omitted closing quote only for complete JSON before the next tag.
@@ -5158,6 +5218,12 @@ fn parse_quoted_xmlish_attr_value(value: &str, quote: u8) -> Option<String> {
         Value::Object(_) | Value::Array(_) => Some(decoded),
         _ => None,
     }
+}
+
+fn starts_with_xmlish_attr(value: &str) -> bool {
+    value.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    })
 }
 
 fn unescape_xmlish(value: &str) -> String {
@@ -5243,10 +5309,7 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
         step.file_id = value;
     }
     if let Some(value) = lookup("file_ids") {
-        step.file_ids = serde_json::from_str(&value)
-            .ok()
-            .or_else(|| xmlish_reference_list(&value))
-            .unwrap_or_else(|| value.split(',').map(|id| id.trim().to_owned()).collect());
+        step.file_ids = reference_list(&value);
     }
     if let Some(value) = lookup("query") {
         step.query = value;
@@ -5295,15 +5358,7 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
         step.code = value;
     }
     if let Some(value) = lookup("send_files") {
-        step.send_files = serde_json::from_str(&value)
-            .ok()
-            .or_else(|| xmlish_reference_list(&value))
-            .unwrap_or_else(|| {
-                value
-                    .split(',')
-                    .map(|path| path.trim().to_owned())
-                    .collect()
-            });
+        step.send_files = reference_list(&value);
     }
     if let Some(value) = lookup("emoji") {
         step.emoji = value;
@@ -6563,6 +6618,43 @@ mod tests {
             parse_xmlish_attr_value("\"[1] and more\">"),
             Some("[1] and more".to_owned())
         );
+    }
+
+    #[test]
+    fn a_failed_tool_tells_the_model_the_cause_and_whether_a_corrected_call_can_work() {
+        let result = ToolResult::failed(ToolError::permanent(
+            "vip_only",
+            "Songs need VIP.",
+            "Name /vip.",
+        ));
+        assert_eq!(
+            serde_json::to_value(&result).expect("tool result")["error"],
+            serde_json::json!({
+                "code": "vip_only",
+                "reason": "Songs need VIP.",
+                "next_step": "Name /vip.",
+                "retryable": false,
+            })
+        );
+    }
+
+    #[test]
+    fn loosely_quoted_reference_lists_keep_every_handle() {
+        for list in [
+            r#""['message_1_image_1', 'message_2_image_1']""#,
+            r#""[message_1_image_1, message_2_image_1]""#,
+            r#""[\"message_1_image_1\", \"message_2_image_1\"]""#,
+            r#""message_1_image_1, message_2_image_1""#,
+            r#""["message_1_image_1", "message_2_image_1"] prompt="other""#,
+        ] {
+            let raw = format!(r#"<draw_image prompt="combine" file_ids={list} />"#);
+            let parsed = parse_assistant_content(&raw).expect("tool call");
+            assert_eq!(
+                parsed.tool_steps[0].file_ids,
+                ["message_1_image_1", "message_2_image_1"],
+                "{raw}"
+            );
+        }
     }
 
     #[test]

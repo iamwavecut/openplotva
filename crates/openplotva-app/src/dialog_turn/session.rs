@@ -25,8 +25,8 @@ use openplotva_dialog::{
     SESSION_REACT_TO_MESSAGE_SPEC, SESSION_REACTION_ALLOWED_EMOJI, SESSION_SEND_MESSAGE_SPEC,
     STEP_CRAWL_URL, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_MAKE_MOVIE, STEP_MAKE_VIDEO,
     STEP_QUEUE_STATUS, STEP_REACT_TO_MESSAGE, STEP_SEND_MESSAGE, STEP_UNDERSTAND_MEDIA,
-    STEP_WEB_SEARCH, SessionMessage, SessionToolCall, ToolContext, ToolContinuation, ToolResult,
-    ToolStep, ToolsMode, chat_completion_tools_for_specs, dialog_tool_context,
+    STEP_WEB_SEARCH, SessionMessage, SessionToolCall, ToolContext, ToolContinuation, ToolError,
+    ToolResult, ToolStep, ToolsMode, chat_completion_tools_for_specs, dialog_tool_context,
     dialog_tool_continuation, dispatch_dialog_tool, tool_call_arguments,
     turn::{
         ANTI_LOOP_HINT, QueuedSideEffect, SIDE_EFFECT_KIND_IMAGE, SIDE_EFFECT_KIND_MUSIC,
@@ -670,7 +670,7 @@ where
     {
         if let Some(key) = event.data.get("key") {
             let result = event.data.get("result").and_then(|value| serde_json::from_str(value).ok())
-                .unwrap_or_else(|| ToolResult::failed("effect_outcome_unknown", "An earlier attempt started this action. Inspect its status. Do not repeat it."));
+                .unwrap_or_else(|| ToolResult::failed(ToolError::permanent("effect_outcome_unknown","An earlier attempt of this turn started this action and was interrupted, so the bot does not know whether it was done.","Do not repeat the action. Check get_job_status, and tell the user that the result is not confirmed.")));
             state
                 .tool_result_cache
                 .insert(key.clone(), ("recovered".into(), result));
@@ -1534,10 +1534,7 @@ where
                 .admit_tool(std::time::Duration::try_from(remaining).unwrap_or_default())
             {
                 (
-                    ToolResult::failed(
-                        "tool_budget_exhausted",
-                        "Tool limit or deadline reached. Finish using the available results.",
-                    ),
+                    ToolResult::failed(ToolError::permanent("tool_budget_exhausted","Not started: this turn has no tool calls or no time left.","Do not call more tools. Answer from the results you already have, and say plainly which part you did not manage to check.")),
                     0,
                     false,
                 )
@@ -1580,7 +1577,7 @@ where
                     effects,
                     queue,
                     ctx.item_id,
-                )).await.unwrap_or_else(|_| ToolResult::failed("effect_outcome_unknown", "The tool deadline expired. Do not repeat an action whose outcome is unknown."));
+                )).await.unwrap_or_else(|_| ToolResult::failed(ToolError::permanent("effect_outcome_unknown","The action did not finish in the time of this turn, so the bot does not know whether it was done.","Do not repeat the action. Tell the user that the result is not confirmed.")));
                 (result, tool_started.elapsed().as_millis(), true)
             };
             if executed {
@@ -1588,10 +1585,7 @@ where
             }
             if call.step.step == STEP_UNDERSTAND_MEDIA && (executed || result.error.is_some()) {
                 blind_generation.get_or_insert_with(|| {
-                    ToolResult::failed(
-                        "generation_waits_for_media",
-                        "Not started: this call was written before the understand_media result was known. Read that result first, then call the generation tool again alone, with the actual content of the media in the request. If the media could not be read, ask the user to send it.",
-                    )
+                    ToolResult::failed(ToolError::retryable("generation_waits_for_media","Not started: this call was written before the understand_media result was known.","Read that result first, then call the generation tool again alone, with the actual content of the media in the request. If the media could not be read, tell the user why and ask them to send it."))
                 });
             }
             if executed && effect_tool(&call.step.step)
@@ -1752,10 +1746,11 @@ where
 }
 
 fn reference_read_first_result() -> ToolResult {
-    ToolResult::failed(
+    ToolResult::failed(ToolError::retryable(
         REFERENCE_READ_FIRST,
-        "Not started: the request was written before anyone looked at these pictures. Their content is in data.media. Call the same tool again with the same file_ids and a request that fits what the pictures show.",
-    )
+        "Not started: the request was written before anyone looked at these pictures. Their content is now in data.media.",
+        "Call the same tool again with the same file_ids and a request that fits what the pictures show. If data.media has an error for a picture, tell the user why the bot cannot see it.",
+    ))
 }
 
 /// Reads for the pictures this generation will use that the dialog shows without a description.
@@ -2239,11 +2234,20 @@ async fn dispatch_session_tool_with_timeout(
 ) -> ToolResult {
     match tokio::time::timeout(slice, dispatch_dialog_tool(toolbox, meta, step)).await {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => ToolResult::failed("tool_error", error.to_string()),
-        Err(_) => ToolResult::failed(
-            "tool_timeout",
-            format!("tool did not finish within {}s", slice.as_secs()),
+        Ok(Err(error)) => crate::tool_errors::internal_fault(
+            format!("{}_failed", step.step),
+            &format!("{} was not carried out", step.step),
+            &error,
         ),
+        Err(_) => ToolResult::failed(ToolError::permanent(
+            "tool_timeout",
+            format!(
+                "{} did not finish in {} seconds, and this turn has no more time for it.",
+                step.step,
+                slice.as_secs()
+            ),
+            "Do not call it again in this turn. Answer from what you already have, and tell the user which part took too long.",
+        )),
     }
 }
 
@@ -2280,10 +2284,14 @@ where
     let step = &exec.call.step;
     let requested = exec.meta.message_meta.requested_tool.as_str();
     if is_generation_tool(requested) && is_generation_tool(&step.step) && requested != step.step {
-        return ToolResult::failed(
+        return ToolResult::failed(ToolError::permanent(
             "generation_tool_mismatch",
-            format!("The user requested {requested}. Use that generation tool."),
-        );
+            format!(
+                "Not started: the user asked for {requested} with a command, and this call was {}.",
+                step.step
+            ),
+            format!("Call {requested} instead."),
+        ));
     }
     let mut tool_meta = exec.meta.clone();
     tool_meta.invocation_id = Some(exec.invocation_id.clone());
@@ -2308,10 +2316,11 @@ where
             || !tool_meta.message_meta.attachments.is_empty()
             || !matches!(step.step.as_str(), STEP_DRAW_IMAGE | STEP_GENERATE_SONG)
         {
-            return ToolResult::failed(
+            return ToolResult::failed(ToolError::retryable(
                 "gift_denied",
-                "No unused spontaneous gift opportunity, or this is an edit. Apply ordinary requester permissions.",
-            );
+                "Not started as a gift: a gift is allowed once, only in a message the bot writes on its own, and never for an edit of someone's picture.",
+                "If the user asked for this generation, call the same tool again without gift: the usual limits then apply. Otherwise answer with text.",
+            ));
         }
         *exec.gift_used = true;
         tool_meta.message_meta.agent_gift = true;
@@ -2325,10 +2334,11 @@ where
                 .and_then(Value::as_str)
                 != Some("random")
             {
-                return ToolResult::failed(
+                return ToolResult::failed(ToolError::permanent(
                     "answer_required",
-                    "Answer or clarify the addressed request",
-                );
+                    "The turn was not finished: the user addressed the bot, so silence is not an answer.",
+                    "Write the answer as plain text, or ask the one question you need answered.",
+                ));
             }
             ToolResult {
                 status: "ok".into(),
@@ -2338,13 +2348,24 @@ where
         STEP_SEND_MESSAGE => {
             if let Some(reason) = media_reply_rejection(&step.text, exec.generation_queue_confirmed)
             {
-                return ToolResult::failed("unconfirmed_response", reason);
+                return ToolResult::failed(ToolError::retryable(
+                    "unconfirmed_response",
+                    format!("The message was not sent. {reason}"),
+                    "Correct the text and call send_message again.",
+                ));
             }
             let mut target = exec.params.clone();
             target.meta["agent_final_reply"] = Value::Bool(false);
             if step.target_message_id != 0 {
                 let Ok(id) = i32::try_from(step.target_message_id) else {
-                    return ToolResult::failed("invalid_target", "Invalid message ID");
+                    return ToolResult::failed(ToolError::retryable(
+                        "invalid_target",
+                        format!(
+                            "The message was not sent: {} is not a message ID of this chat.",
+                            step.target_message_id
+                        ),
+                        "Copy message_id from the dialog or from get_messages, or omit target_message_id to answer the current message.",
+                    ));
                 };
                 target.message_id = id;
             }
@@ -2383,10 +2404,14 @@ where
                         .ok()
                     });
                 if target.message_id != exec.params.message_id && source.is_none() {
-                    return ToolResult::failed(
+                    return ToolResult::failed(ToolError::retryable(
                         "unknown_target",
-                        "Read a retained message from this chat before replying to it",
-                    );
+                        format!(
+                            "The message was not sent: the bot has no stored message {} in this chat. It is from another chat, deleted, or too old.",
+                            target.message_id
+                        ),
+                        "Find the right message with history_search or get_messages and use its message_id, or omit target_message_id to answer the current message.",
+                    ));
                 }
                 if let Some(source) = source {
                     let source_text = if !source.text.is_empty() {
@@ -2405,7 +2430,11 @@ where
             }
             let sanitized = exec.links.prepare_response(&step.text);
             if sanitized.trim().is_empty() {
-                return ToolResult::failed("empty_text", "message text is empty after sanitizing");
+                return ToolResult::failed(ToolError::retryable(
+                    "empty_text",
+                    "The message was not sent: no text is left in it once the unsupported markup and links are removed.",
+                    "Call send_message again with readable text, or go on without this message.",
+                ));
             }
             let round_now = exec.now
                 + TimeDuration::try_from(exec.processing_started.elapsed()).unwrap_or_default();
@@ -2425,13 +2454,14 @@ where
         STEP_REACT_TO_MESSAGE => {
             let emoji = step.emoji.trim();
             if !SESSION_REACTION_ALLOWED_EMOJI.contains(&emoji) {
-                return ToolResult::failed(
+                return ToolResult::failed(ToolError::retryable(
                     "emoji_not_allowed",
+                    format!("The reaction was not set: Telegram has no reaction {emoji:?}."),
                     format!(
-                        "this emoji is not in the allowed reaction list; use one of: {}",
+                        "Call react_to_message again with one of these: {}",
                         SESSION_REACTION_ALLOWED_EMOJI.join(" ")
                     ),
-                );
+                ));
             }
             let message_id = if step.target_message_id != 0 {
                 step.target_message_id
@@ -2439,13 +2469,17 @@ where
                 i64::from(exec.params.message_id)
             };
             if exec.reacted_message_ids.contains(&message_id) {
-                return ToolResult::failed(
+                return ToolResult::failed(ToolError::permanent(
                     "already_reacted",
-                    "you already reacted to this message this turn; a new reaction only replaces it",
-                );
+                    "You already reacted to this message in this turn. A new reaction would only replace the first one.",
+                    "Go on without another reaction.",
+                ));
             }
             let Some(reactor) = exec.cfg.reactor else {
-                return ToolResult::failed("reactions_unavailable", "reactions are not wired");
+                return crate::tool_errors::unavailable(
+                    "reactions_unavailable",
+                    "Setting reactions",
+                );
             };
             // The chat id is always the session's own chat — the model cannot
             // react into other chats no matter what it passes.
@@ -2458,20 +2492,35 @@ where
                         ..ToolResult::default()
                     }
                 }
-                Err(error) => ToolResult::failed("reaction_failed", error),
+                Err(error) => {
+                    tracing::warn!(%error, "session reaction failed");
+                    ToolResult::failed(ToolError::permanent(
+                        "reaction_failed",
+                        "Telegram did not set the reaction. The usual causes: the chat does not allow this emoji or any reactions, or the message is deleted.",
+                        "Do not try another reaction. Go on with the text answer, and do not mention this unless the user asked for a reaction.",
+                    ))
+                }
             }
         }
         STEP_DRAW_IMAGE if *exec.draws_scheduled >= exec.cfg.max_draws.max(0) => {
-            ToolResult::failed(
+            ToolResult::failed(ToolError::permanent(
                 "draw_limit",
-                "image generation was already scheduled this turn",
-            )
+                format!(
+                    "Not started: {} picture request(s) are already queued in this turn, the most allowed for one answer.",
+                    exec.draws_scheduled
+                ),
+                "Do not call draw_image again in this turn. If the user wanted more pictures, say that the bot draws them one request at a time and that they can ask for the next one.",
+            ))
         }
         STEP_GENERATE_SONG if *exec.songs_scheduled >= exec.cfg.max_songs.max(0) => {
-            ToolResult::failed(
+            ToolResult::failed(ToolError::permanent(
                 "song_limit",
-                "song generation was already scheduled this turn",
-            )
+                format!(
+                    "Not started: {} song(s) are already queued in this turn, the most allowed for one answer.",
+                    exec.songs_scheduled
+                ),
+                "Do not call generate_song again in this turn. If the user wanted more songs, say that they can ask for the next one separately.",
+            ))
         }
         _ => {
             exec.budget.extend_for_tool_start();
@@ -2529,13 +2578,23 @@ where
         };
     }
     if i64::from(sent.intermediate_count) >= i64::from(max_messages.max(0)) {
-        return ToolResult::failed(
+        return ToolResult::failed(ToolError::permanent(
             "message_limit",
-            "per-turn message limit reached; write your final answer",
-        );
+            format!(
+                "The message was not sent: this turn has already sent {} messages, the most allowed.",
+                sent.intermediate_count
+            ),
+            "Put everything that is left into the final answer as plain text.",
+        ));
     }
     if let Err(validation) = validate_dialog_answer_deliverable(sanitized) {
-        return ToolResult::failed("undeliverable", validation.to_string());
+        return ToolResult::failed(ToolError::retryable(
+            "undeliverable",
+            format!(
+                "The message was not sent, because Telegram would not accept it: {validation}."
+            ),
+            "Call send_message again with a shorter text or simpler markup, or split the text into several messages.",
+        ));
     }
     let first_send = !sent.any();
     let explicit_reply = params
@@ -2566,7 +2625,9 @@ where
                 ..ToolResult::default()
             }
         }
-        Err(error) => ToolResult::failed("send_failed", error.to_string()),
+        Err(error) => {
+            crate::tool_errors::internal_fault("send_failed", "The message was not sent", &error)
+        }
     }
 }
 
@@ -3225,7 +3286,11 @@ mod tests {
         assert_eq!(
             session_batch_disposition(
                 &[call(STEP_DRAW_IMAGE)],
-                &[ToolResult::failed("draw_failed", "draw failed")],
+                &[ToolResult::failed(openplotva_dialog::ToolError::permanent(
+                    "draw_failed",
+                    "draw failed",
+                    "Tell the user."
+                ))],
             ),
             SessionBatchDisposition::ContinueForResults
         );
@@ -3250,7 +3315,11 @@ mod tests {
         );
         for result in [
             ok(),
-            ToolResult::failed("draw_api_failed", "not delivered"),
+            ToolResult::failed(openplotva_dialog::ToolError::permanent(
+                "draw_api_failed",
+                "not delivered",
+                "Tell the user.",
+            )),
             ToolResult {
                 data: Some(serde_json::json!({"delivered": false})),
                 ..ok()
@@ -3287,10 +3356,11 @@ mod tests {
         assert_eq!(
             session_batch_disposition(
                 &[call(openplotva_dialog::STEP_CURRENCY_RATES)],
-                &[ToolResult::failed(
+                &[ToolResult::failed(openplotva_dialog::ToolError::permanent(
                     "currency_rates_failed",
-                    "rates fetch failed"
-                )],
+                    "rates fetch failed",
+                    "Tell the user."
+                ))],
             ),
             SessionBatchDisposition::ContinueForResults
         );

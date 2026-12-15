@@ -12,7 +12,7 @@ use crate::{
     STEP_CURRENCY_RATES, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_HISTORY_SEARCH, STEP_MAKE_MOVIE,
     STEP_MAKE_VIDEO, STEP_QUEUE_STATUS, STEP_RUN_PYTHON, STEP_TRANSLATE_TEXT,
     STEP_UNDERSTAND_MEDIA, STEP_WEB_SEARCH, STEP_YOUTUBE_SUMMARY, SongRequest, ToolContext,
-    ToolResult, ToolStep, ToolboxError, VideoRequest, VisionRequest,
+    ToolError, ToolResult, ToolStep, ToolboxError, VideoRequest, VisionRequest,
 };
 
 /// Longest explicit draw request, in words, that is shown as the caption unchanged.
@@ -48,10 +48,11 @@ pub async fn dispatch_dialog_tool(
         && crate::sanitize_tool_text(&step.caption).is_empty()
         && verbatim_draw_caption(&meta.message_meta).is_none()
     {
-        return Ok(ToolResult::failed(
+        return Ok(ToolResult::failed(ToolError::retryable(
             "image_caption_required",
+            "The picture was not started: the caption argument is empty.",
             "Retry with a nonempty caption describing the requested image in the user's language. Remove the bot address and the request to draw. Keep generation instructions in prompt.",
-        ));
+        )));
     }
     match step.step.as_str() {
         "draw_api" | "get_messages" | "get_user_status" | "get_job_status" | "memory_search"
@@ -62,10 +63,11 @@ pub async fn dispatch_dialog_tool(
         }
         STEP_DRAW_IMAGE => {
             if step.prompt.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "draw_image_prompt_empty",
-                    "draw_image prompt is empty",
-                ));
+                    "The picture was not started: the prompt argument is empty.",
+                    "Call draw_image again with a prompt that describes the picture the user asked for. If it is unclear what to draw, ask the user.",
+                )));
             }
             toolbox
                 .draw_image(DrawRequest {
@@ -86,10 +88,11 @@ pub async fn dispatch_dialog_tool(
             // perfectly good topic, so fall back to it like web_search does.
             let topic = non_empty_or(&step.topic, &meta.message_text);
             if topic.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "generate_song_topic_empty",
-                    "generate_song topic is empty",
-                ));
+                    "The song was not started: the topic argument is empty, and the user's message has no text to use instead.",
+                    "Call generate_song again with the topic and the wishes the user stated. If they stated none, ask what the song should be about.",
+                )));
             }
             toolbox
                 .generate_song(SongRequest {
@@ -102,19 +105,24 @@ pub async fn dispatch_dialog_tool(
             let movie = step.step == STEP_MAKE_MOVIE;
             let prompt = non_empty_or(&step.prompt, &meta.message_text);
             if prompt.trim().is_empty() {
-                return Ok(if movie {
-                    ToolResult::failed("make_movie_prompt_empty", "make_movie prompt is empty")
-                } else {
-                    ToolResult::failed("make_video_prompt_empty", "make_video prompt is empty")
-                });
+                return Ok(ToolResult::failed(ToolError::retryable(
+                    if movie {
+                        "make_movie_prompt_empty"
+                    } else {
+                        "make_video_prompt_empty"
+                    },
+                    "The video was not started: the prompt argument is empty, and the user's message has no text to use instead.",
+                    "Call the tool again with a prompt that says who or what the video shows and what happens. If the user did not say, ask them.",
+                )));
             }
             if crate::sanitize_tool_text(&step.caption).is_empty()
                 && verbatim_video_caption(&meta.message_meta).is_none()
             {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "video_caption_required",
+                    "The video was not started: the caption argument is empty.",
                     "Retry with a nonempty caption naming the requested clip in the user's language. Remove the bot address and the request to make a video. Keep generation instructions in prompt.",
-                ));
+                )));
             }
             let request = VideoRequest {
                 context: meta.clone(),
@@ -132,10 +140,9 @@ pub async fn dispatch_dialog_tool(
         }
         STEP_UNDERSTAND_MEDIA => {
             let Some(file_id) = vision_tool_file_id(&step.file_id, meta) else {
-                return Ok(ToolResult::failed(
-                    "understand_media_file_empty",
-                    "tool protocol error: understand_media file_id is empty",
-                ));
+                return Ok(ToolResult::failed(understand_media_file_empty(
+                    &meta.message_meta,
+                )));
             };
             toolbox
                 .understand_media(VisionRequest {
@@ -155,28 +162,31 @@ pub async fn dispatch_dialog_tool(
         STEP_WEB_SEARCH => {
             let query = non_empty_or(&step.query, &meta.message_text);
             if query.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "web_search_query_empty",
-                    "web_search query is empty",
-                ));
+                    "Nothing was searched: the query argument is empty, and the user's message has no text to use instead.",
+                    "Call web_search again with a query. If it is unclear what to look for, ask the user.",
+                )));
             }
             toolbox.web_search(query).await
         }
         STEP_CRAWL_URL => {
             if step.url.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "crawl_url_url_empty",
-                    "crawl_url url is empty",
-                ));
+                    "No page was opened: the url argument is empty.",
+                    "Call crawl_url again with the full address in the url argument, copied from the dialog or from search results. If there is no address, use web_search instead.",
+                )));
             }
             toolbox.crawl_url(step.url.clone()).await
         }
         STEP_YOUTUBE_SUMMARY => {
             if step.video.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "youtube_summary_video_empty",
-                    "youtube_summary video is empty",
-                ));
+                    "No video was read: the video argument is empty.",
+                    "Call youtube_summary again with the YouTube link in the video argument. If the dialog has no link, ask the user for it.",
+                )));
             }
             toolbox.youtube_summary(step.video.clone()).await
         }
@@ -184,10 +194,11 @@ pub async fn dispatch_dialog_tool(
         STEP_CANCEL_DRAWING => toolbox.cancel_drawing(meta.user_id, meta.chat_id).await,
         STEP_TRANSLATE_TEXT => {
             if step.text.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "translate_text_empty",
-                    "translate_text text is empty",
-                ));
+                    "Nothing was translated: the text argument is empty.",
+                    "Call translate_text again with the source text in the text argument, or translate it yourself.",
+                )));
             }
             let target_lang = non_empty_or(&step.target_lang, "ru");
             toolbox.translate_text(step.text.clone(), target_lang).await
@@ -206,10 +217,11 @@ pub async fn dispatch_dialog_tool(
         }
         STEP_HISTORY_SEARCH => {
             if step.query.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "history_search_query_empty",
-                    "history_search query is empty",
-                ));
+                    "The chat history was not searched: the query argument is empty.",
+                    "Call history_search again with a few keywords from the messages you need, or with author_id to find messages of one person.",
+                )));
             }
             toolbox
                 .history_search(HistorySearchRequest {
@@ -220,10 +232,11 @@ pub async fn dispatch_dialog_tool(
         }
         STEP_RUN_PYTHON => {
             if step.code.trim().is_empty() {
-                return Ok(ToolResult::failed(
+                return Ok(ToolResult::failed(ToolError::retryable(
                     "run_python_code_empty",
-                    "run_python code is empty",
-                ));
+                    "No script ran: the code argument is empty or missing.",
+                    "Call run_python again with the complete script in the code argument.",
+                )));
             }
             toolbox
                 .run_python(PythonRunRequest {
@@ -246,10 +259,11 @@ pub async fn dispatch_dialog_tool(
                 })
                 .await
         }
-        other => Ok(ToolResult::failed(
+        other => Ok(ToolResult::failed(ToolError::permanent(
             "unsupported_tool",
-            format!("unsupported step {other:?}"),
-        )),
+            format!("There is no tool named {other:?}."),
+            "Use one of the tools offered in this dialog, or answer without a tool.",
+        ))),
     }
 }
 
@@ -271,31 +285,44 @@ fn vision_tool_file_id(file_id: &str, meta: &ToolContext) -> Option<String> {
 }
 
 fn single_current_media_file_id(meta: &ChatMessageMeta) -> Option<String> {
-    let mut found = None;
-    for attachment in &meta.attachments {
-        if !matches!(
-            attachment.kind.trim().to_ascii_lowercase().as_str(),
-            "image"
-                | "video"
-                | "animation"
-                | "video_note"
-                | "voice"
-                | "audio"
-                | "sticker"
-                | "document"
-        ) {
-            continue;
-        }
-        let file_id = attachment.file_unique_id.trim();
-        if file_id.is_empty() {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(file_id.to_owned());
-    }
-    found
+    let mut files = current_media_file_ids(meta);
+    let file_id = files.next()?;
+    files.next().is_none().then(|| file_id.to_owned())
+}
+
+fn current_media_file_ids(meta: &ChatMessageMeta) -> impl Iterator<Item = &str> {
+    meta.attachments
+        .iter()
+        .filter(|attachment| {
+            matches!(
+                attachment.kind.trim().to_ascii_lowercase().as_str(),
+                "image"
+                    | "video"
+                    | "animation"
+                    | "video_note"
+                    | "voice"
+                    | "audio"
+                    | "sticker"
+                    | "document"
+            )
+        })
+        .map(|attachment| attachment.file_unique_id.trim())
+        .filter(|file_id| !file_id.is_empty())
+}
+
+fn understand_media_file_empty(meta: &ChatMessageMeta) -> ToolError {
+    let files = current_media_file_ids(meta).count();
+    ToolError::retryable(
+        "understand_media_file_empty",
+        if files == 0 {
+            "No media was read: the file_id argument is empty, and the current message has no attachment.".to_owned()
+        } else {
+            format!(
+                "No media was read: the file_id argument is empty, and the current message has {files} attachments, so it is unclear which one to read."
+            )
+        },
+        "Call understand_media again with the file_id of the attachment the user means, copied from the dialog. If the dialog shows no such attachment, ask the user to send the file again or to reply to the message that has it.",
+    )
 }
 
 fn non_empty_or(value: &str, fallback: &str) -> String {
@@ -333,7 +360,13 @@ mod tests {
     impl DialogToolbox for TopicRecorder {
         fn generate_song<'a>(&'a self, req: SongRequest) -> ToolboxFuture<'a> {
             self.topics.lock().expect("recorder lock").push(req.topic);
-            Box::pin(async { Ok(ToolResult::failed("test_sink", "recorded")) })
+            Box::pin(async {
+                Ok(ToolResult::failed(ToolError::permanent(
+                    "test_sink",
+                    "recorded",
+                    "none",
+                )))
+            })
         }
     }
 

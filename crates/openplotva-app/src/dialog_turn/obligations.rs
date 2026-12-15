@@ -25,6 +25,7 @@ use super::signal::{
     DEFAULT_DIALOG_TERMINAL_REACTION_EMOJI, DispatcherTerminalUserSignal, SignalTarget,
     TerminalUserSignal, UserSignalResult,
 };
+use crate::image_jobs::IMAGE_SAFETY_BLOCKED_STAGE;
 use crate::virtual_messages::{
     QueueTextRequest, VirtualIdFactory, monotonic_virtual_id_factory, queue_text_message_parts,
 };
@@ -322,7 +323,10 @@ pub struct ObligationNoticeTarget<'a> {
     pub thread_id: Option<i32>,
     /// Trigger message the notice replies to (also scopes the debounce key).
     pub trigger_message_id: i32,
+    /// Fixed wording, sent when the model writes none.
     pub text: &'a str,
+    /// Why the generation failed, for the wording the model writes.
+    pub cause: &'a str,
 }
 
 /// Observable result of one notice attempt.
@@ -439,7 +443,11 @@ impl DeliveryObligationNotifier for DispatcherDeliveryObligationNotifier {
                             target.chat_id,
                             target.thread_id,
                             target.trigger_message_id,
-                            target.text,
+                            if target.cause.is_empty() {
+                                target.text
+                            } else {
+                                target.cause
+                            },
                         ),
                     )
                     .await
@@ -681,7 +689,15 @@ async fn resolve_obligation(
                     .await?
                 {
                     report.failed_notified += 1;
-                    send_notice(notifier, obligation, OBLIGATION_FAILURE_NOTICE, report).await;
+                    let cause = failure_cause(record.error.as_deref());
+                    send_notice(
+                        notifier,
+                        obligation,
+                        OBLIGATION_FAILURE_NOTICE,
+                        cause,
+                        report,
+                    )
+                    .await;
                     notifier
                         .signal_failure_reaction(obligation_reaction_target(obligation))
                         .await;
@@ -699,11 +715,36 @@ async fn resolve_obligation(
                             .iter()
                             .any(|event| event.stage == "image_partial_result")
                         {
-                            send_notice(notifier, obligation, OBLIGATION_PARTIAL_NOTICE, report)
-                                .await;
+                            send_notice(
+                                notifier,
+                                obligation,
+                                OBLIGATION_PARTIAL_NOTICE,
+                                "",
+                                report,
+                            )
+                            .await;
                         }
                         notifier
                             .clear_lifecycle_reaction(obligation_reaction_target(obligation))
+                            .await;
+                    }
+                } else if record
+                    .events
+                    .iter()
+                    .any(|event| event.stage == IMAGE_SAFETY_BLOCKED_STAGE)
+                {
+                    if store
+                        .mark_notified(
+                            obligation.id,
+                            DELIVERY_OBLIGATION_STATE_FAILED_NOTIFIED,
+                            "safety_blocked",
+                            now,
+                        )
+                        .await?
+                    {
+                        report.failed_notified += 1;
+                        notifier
+                            .signal_failure_reaction(obligation_reaction_target(obligation))
                             .await;
                     }
                 } else if store
@@ -716,7 +757,15 @@ async fn resolve_obligation(
                     .await?
                 {
                     report.orphaned_notified += 1;
-                    send_notice(notifier, obligation, OBLIGATION_FAILURE_NOTICE, report).await;
+                    let cause = failure_cause(record.error.as_deref());
+                    send_notice(
+                        notifier,
+                        obligation,
+                        OBLIGATION_FAILURE_NOTICE,
+                        cause,
+                        report,
+                    )
+                    .await;
                     notifier
                         .signal_failure_reaction(obligation_reaction_target(obligation))
                         .await;
@@ -752,7 +801,14 @@ async fn resolve_obligation(
                 .await?
             {
                 report.orphaned_notified += 1;
-                send_notice(notifier, obligation, OBLIGATION_FAILURE_NOTICE, report).await;
+                send_notice(
+                    notifier,
+                    obligation,
+                    OBLIGATION_FAILURE_NOTICE,
+                    GENERATION_LOST,
+                    report,
+                )
+                .await;
                 notifier
                     .signal_failure_reaction(obligation_reaction_target(obligation))
                     .await;
@@ -783,7 +839,7 @@ async fn resolve_in_flight_deadline(
         let new_deadline = now + timeouts.for_kind(&obligation.kind);
         if store.extend_once(obligation.id, new_deadline, now).await? {
             report.extended += 1;
-            send_notice(notifier, obligation, OBLIGATION_EXTENDED_NOTICE, report).await;
+            send_notice(notifier, obligation, OBLIGATION_EXTENDED_NOTICE, "", report).await;
         }
         return Ok(());
     }
@@ -808,7 +864,14 @@ async fn resolve_in_flight_deadline(
         {
             report.tickets_cancelled += 1;
         }
-        send_notice(notifier, obligation, OBLIGATION_FAILURE_NOTICE, report).await;
+        send_notice(
+            notifier,
+            obligation,
+            OBLIGATION_FAILURE_NOTICE,
+            GENERATION_TOO_LONG,
+            report,
+        )
+        .await;
         notifier
             .signal_failure_reaction(obligation_reaction_target(obligation))
             .await;
@@ -816,10 +879,29 @@ async fn resolve_in_flight_deadline(
     Ok(())
 }
 
+/// Why a queued generation failed, for the notice the model writes. The raw error stays in the
+/// job record.
+fn failure_cause(error: Option<&str>) -> &'static str {
+    let error = error.unwrap_or_default();
+    if error.starts_with("send ") {
+        "the generation finished, but Telegram did not accept the result for this chat"
+    } else if crate::tool_errors::is_timeout(error) {
+        GENERATION_TOO_LONG
+    } else {
+        "the generation service on the bot's side failed while it worked on the request"
+    }
+}
+
+const GENERATION_TOO_LONG: &str =
+    "the generation did not finish in the time allowed for it and was stopped";
+const GENERATION_LOST: &str =
+    "the bot lost the queued request before the generation finished, so nothing will be sent";
+
 async fn send_notice(
     notifier: &dyn DeliveryObligationNotifier,
     obligation: &DeliveryObligationRecord,
     text: &str,
+    cause: &str,
     report: &mut ObligationWatchTickReport,
 ) {
     let result = notifier
@@ -828,6 +910,7 @@ async fn send_notice(
             thread_id: obligation.thread_id,
             trigger_message_id: obligation.trigger_message_id,
             text,
+            cause,
         })
         .await;
     match result {
@@ -1293,6 +1376,20 @@ mod tests {
         DeliveryObligationTimeouts::from_secs(1200, 1800)
     }
 
+    #[test]
+    fn a_failure_notice_names_the_stage_that_failed_and_no_raw_error() {
+        assert!(failure_cause(Some("send video: Forbidden")).contains("Telegram"));
+        assert_eq!(
+            failure_cause(Some("draw-api poll timed out after 300s")),
+            GENERATION_TOO_LONG
+        );
+        for error in [None, Some("connection refused http://10.0.0.7:8090")] {
+            let cause = failure_cause(error);
+            assert!(cause.contains("generation service"), "{cause}");
+            assert!(!cause.contains("10.0.0.7"), "{cause}");
+        }
+    }
+
     #[tokio::test]
     async fn watcher_resolves_tickets_by_state_table() {
         let now = base_time();
@@ -1326,6 +1423,19 @@ mod tests {
                 ticket: Some(ticket(500, JobStatus::Completed, None)),
                 expected_state: DELIVERY_OBLIGATION_STATE_ORPHANED_NOTIFIED,
                 expected_notice: Some(OBLIGATION_FAILURE_NOTICE),
+                expected_reaction: Some("fail"),
+            },
+            Case {
+                name: "a safety block was already explained to the user",
+                ticket: Some(TaskQueueRecord {
+                    events: vec![openplotva_taskman::TaskQueueJobEvent {
+                        stage: IMAGE_SAFETY_BLOCKED_STAGE.to_owned(),
+                        ..Default::default()
+                    }],
+                    ..ticket(500, JobStatus::Completed, None)
+                }),
+                expected_state: DELIVERY_OBLIGATION_STATE_FAILED_NOTIFIED,
+                expected_notice: None,
                 expected_reaction: Some("fail"),
             },
             Case {
@@ -1648,6 +1758,7 @@ mod tests {
                 thread_id: None,
                 trigger_message_id: 100,
                 text: OBLIGATION_FAILURE_NOTICE,
+                cause: GENERATION_TOO_LONG,
             })
             .await;
 

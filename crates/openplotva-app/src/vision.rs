@@ -1389,13 +1389,14 @@ impl TelegramMediaDescriber {
             Ok(Some(record)) if record.asr_status == TELEGRAM_FILE_ASR_STATUS_COMPLETED => {
                 result.transcript = record.asr_text.unwrap_or_default().trim().to_owned();
                 if result.transcript.is_empty() {
-                    result.transcript_error = "ASR completed without transcript text".to_owned();
+                    result.transcript_error = "речь в файле не обнаружена".to_owned();
                 }
             }
             Ok(Some(record)) if record.asr_status == TELEGRAM_FILE_ASR_STATUS_FAILED => {
-                result.transcript_error = record
-                    .asr_error
-                    .unwrap_or_else(|| "ASR failed without diagnostic".to_owned());
+                let detail = record.asr_error.unwrap_or_default();
+                result.download_unavailable |= telegram_download_unavailable_error(&detail);
+                result.transcript_error =
+                    crate::tool_errors::transcript_failure(&detail).to_owned();
             }
             Ok(Some(record)) if record.asr_status == TELEGRAM_FILE_ASR_STATUS_UNAVAILABLE => {
                 result.transcript_note = asr_unavailable_note(&record);
@@ -1403,17 +1404,19 @@ impl TelegramMediaDescriber {
                     telegram_download_unavailable_error(&result.transcript_note);
             }
             Ok(Some(record)) => {
-                result.transcript_error = format!(
-                    "ASR did not complete during media analysis (status={})",
-                    record.asr_status
+                tracing::warn!(
+                    status = record.asr_status,
+                    "speech recognition did not finish"
                 );
+                result.transcript_error = "распознавание речи ещё не закончилось".to_owned();
             }
             Ok(None) => {
-                result.transcript_error =
-                    "Telegram media metadata disappeared during ASR".to_owned();
+                result.transcript_error = "у бота больше нет записи об этом файле".to_owned();
             }
             Err(error) => {
-                result.transcript_error = format!("load ASR result: {error}");
+                tracing::warn!(%error, "failed to load speech recognition result");
+                result.transcript_error =
+                    crate::tool_errors::transcript_failure(&error.to_string()).to_owned();
             }
         }
         result.download_unavailable |= telegram_download_unavailable_error(&format!(

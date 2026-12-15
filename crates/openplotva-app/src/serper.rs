@@ -135,7 +135,9 @@ impl SerperClient {
             }
         })
         .await
-        .map_err(|_| SerperError::message("crawl timed out".to_owned()))?
+        .map_err(|_| SerperError::CrawlTimeout {
+            seconds: self.timeout.as_secs(),
+        })?
     }
 
     async fn perform_search_with_retry(
@@ -209,29 +211,24 @@ fn crawl_redirect_target(
         return Ok(None);
     }
     if redirects >= CRAWL_MAX_REDIRECTS {
-        return Err(SerperError::message(
-            "crawl exceeded 5 redirects".to_owned(),
-        ));
+        return Err(SerperError::Redirects("crawl exceeded 5 redirects"));
     }
     let location = response
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| SerperError::message("crawl redirect has no usable location".to_owned()))?;
+        .ok_or_else(|| SerperError::Redirects("crawl redirect has no usable location"))?;
     response
         .url()
         .join(location)
         .map(Some)
-        .map_err(|_| SerperError::message("crawl redirect has an invalid location".to_owned()))
+        .map_err(|_| SerperError::Redirects("crawl redirect has an invalid location"))
 }
 
 async fn read_crawl_response(mut response: reqwest::Response) -> Result<String, SerperError> {
     if !response.status().is_success() {
-        return Err(SerperError::message(format!(
-            "crawl failed with status {}",
-            response.status().as_u16()
-        )));
+        return Err(SerperError::CrawlStatus(response.status().as_u16()));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
@@ -240,25 +237,23 @@ async fn read_crawl_response(mut response: reqwest::Response) -> Result<String, 
         .map_err(|error| SerperError::ReadResponseBody(error.without_url()))?
     {
         if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
-            return Err(SerperError::message(
-                "page exceeds 2 MiB decoded limit".to_owned(),
-            ));
+            return Err(SerperError::PageTooLarge);
         }
         body.extend_from_slice(&chunk);
     }
-    let body = String::from_utf8(body)
-        .map_err(|_| SerperError::message("page is not UTF-8 text".to_owned()))?;
+    let body =
+        String::from_utf8(body).map_err(|_| SerperError::NotText("page is not UTF-8 text"))?;
     if body
         .chars()
         .any(|ch| ch.is_control() && !ch.is_whitespace())
     {
-        return Err(SerperError::message(
-            "page contains binary control characters".to_owned(),
+        return Err(SerperError::NotText(
+            "page contains binary control characters",
         ));
     }
     let text = html_body_to_plain_text(body.trim());
     if text.is_empty() {
-        return Err(SerperError::message("empty response body".to_owned()));
+        return Err(SerperError::EmptyPage);
     }
     Ok(text)
 }
@@ -305,6 +300,24 @@ pub enum SerperError {
     #[error("{0}")]
     ReadResponseBody(reqwest::Error),
     #[error("{0}")]
+    InvalidUrl(&'static str),
+    #[error("crawl host lookup failed")]
+    HostLookup,
+    #[error("crawl URL resolves to a non-public address")]
+    NonPublicAddress,
+    #[error("crawl timed out")]
+    CrawlTimeout { seconds: u64 },
+    #[error("crawl failed with status {0}")]
+    CrawlStatus(u16),
+    #[error("{0}")]
+    Redirects(&'static str),
+    #[error("page exceeds 2 MiB decoded limit")]
+    PageTooLarge,
+    #[error("{0}")]
+    NotText(&'static str),
+    #[error("empty response body")]
+    EmptyPage,
+    #[error("{0}")]
     Message(String),
 }
 
@@ -321,28 +334,26 @@ struct ValidatedPublicUrl {
 }
 
 async fn validate_public_crawl_url(raw: &str) -> Result<ValidatedPublicUrl, SerperError> {
-    let url = Url::parse(raw).map_err(|_| SerperError::message("invalid crawl URL".to_owned()))?;
+    let url = Url::parse(raw).map_err(|_| SerperError::InvalidUrl("invalid crawl URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err(SerperError::message(
-            "crawl URL is not a permitted public HTTP(S) destination".to_owned(),
+        return Err(SerperError::InvalidUrl(
+            "crawl URL is not a permitted public HTTP(S) destination",
         ));
     }
     let host = url
         .host()
-        .ok_or_else(|| SerperError::message("crawl URL has no host".to_owned()))?;
+        .ok_or_else(|| SerperError::InvalidUrl("crawl URL has no host"))?;
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| SerperError::message("crawl URL has no usable port".to_owned()))?;
+        .ok_or_else(|| SerperError::InvalidUrl("crawl URL has no usable port"))?;
     match host {
         url::Host::Ipv4(address) => {
             let address = IpAddr::V4(address);
             if !is_public_destination_ip(address) {
-                return Err(SerperError::message(
-                    "crawl URL resolves to a non-public address".to_owned(),
-                ));
+                return Err(SerperError::NonPublicAddress);
             }
             Ok(ValidatedPublicUrl {
                 url,
@@ -353,9 +364,7 @@ async fn validate_public_crawl_url(raw: &str) -> Result<ValidatedPublicUrl, Serp
         url::Host::Ipv6(address) => {
             let address = IpAddr::V6(address);
             if !is_public_destination_ip(address) {
-                return Err(SerperError::message(
-                    "crawl URL resolves to a non-public address".to_owned(),
-                ));
+                return Err(SerperError::NonPublicAddress);
             }
             Ok(ValidatedPublicUrl {
                 url,
@@ -367,16 +376,14 @@ async fn validate_public_crawl_url(raw: &str) -> Result<ValidatedPublicUrl, Serp
             let host = host.to_owned();
             let addresses = tokio::net::lookup_host((host.as_str(), port))
                 .await
-                .map_err(|_| SerperError::message("crawl host lookup failed".to_owned()))?
+                .map_err(|_| SerperError::HostLookup)?
                 .collect::<Vec<_>>();
             if addresses.is_empty()
                 || addresses
                     .iter()
                     .any(|address| !is_public_destination_ip(address.ip()))
             {
-                return Err(SerperError::message(
-                    "crawl URL resolves to a non-public address".to_owned(),
-                ));
+                return Err(SerperError::NonPublicAddress);
             }
             Ok(ValidatedPublicUrl {
                 url,
