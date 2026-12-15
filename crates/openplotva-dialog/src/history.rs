@@ -8,7 +8,11 @@ use openplotva_core::{ChatAttachment, ChatMessageMeta, ToolCall};
 
 pub const DEFAULT_CONTEXT_HISTORY_LIMIT: usize = 32;
 
-const REPLY_CHAIN_EXTRA_DEPTH: usize = 4;
+/// Replied-to messages that always stay in the context.
+pub const REPLY_CHAIN_NEAR_DEPTH: usize = 4;
+/// How far a reply chain is followed to find the media the conversation is about.
+pub const REPLY_CHAIN_MEDIA_DEPTH: usize = 64;
+const REPLY_CHAIN_DISTANT_MEDIA: usize = 8;
 
 pub const ROLE_USER: &str = "user";
 pub const ROLE_MODEL: &str = "model";
@@ -552,13 +556,8 @@ pub fn select_history_messages_for_context(
             thread_id,
         );
     }
-    if !should_include_reply_ancestors(&selected, trigger_message_id) {
-        return selected;
-    }
-
     let by_id = index_history_messages_by_id(turns);
-    let ancestors =
-        collect_history_reply_ancestors(&by_id, trigger_message_id, REPLY_CHAIN_EXTRA_DEPTH);
+    let ancestors = collect_history_reply_ancestors(turns, &by_id, trigger_message_id);
     if ancestors.is_empty() {
         return selected;
     }
@@ -693,10 +692,6 @@ fn history_message_is_after(message: &HistoryMessage, trigger: &HistoryMessage) 
     message.message_id > trigger.message_id
 }
 
-fn should_include_reply_ancestors(selected: &[HistoryMessage], trigger_message_id: i32) -> bool {
-    !selected.is_empty() && trigger_message_id != 0 && REPLY_CHAIN_EXTRA_DEPTH > 0
-}
-
 fn append_missing_history_messages(
     selected: &[HistoryMessage],
     extras: &[HistoryMessage],
@@ -738,32 +733,55 @@ fn index_history_messages_by_id(turns: &[HistoryMessage]) -> HashMap<i32, Histor
     indexed
 }
 
+/// Replied-to messages the context needs, nearest first: the closest ones, whatever they hold,
+/// then older ones in the same chain that carry media.
+#[must_use]
+pub fn reply_context_ancestor_ids(turns: &[HistoryMessage], reply_to_id: i32) -> Vec<i32> {
+    let by_id = turns
+        .iter()
+        .filter(|turn| normalize_history_message_kind(turn) == MESSAGE_KIND_TEXT)
+        .map(|turn| (turn.message_id, turn))
+        .collect::<HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    let mut current_id = reply_to_id;
+    while current_id != 0
+        && seen.len() < REPLY_CHAIN_MEDIA_DEPTH
+        && ids.len() < REPLY_CHAIN_NEAR_DEPTH + REPLY_CHAIN_DISTANT_MEDIA
+        && seen.insert(current_id)
+        && let Some(turn) = by_id.get(&current_id)
+    {
+        if seen.len() <= REPLY_CHAIN_NEAR_DEPTH || carries_media(&turn.meta) {
+            ids.push(current_id);
+        }
+        current_id = turn.reply_to_id;
+    }
+    ids
+}
+
+fn carries_media(meta: &ChatMessageMeta) -> bool {
+    meta.attachments.iter().any(|attachment| {
+        !attachment.file_unique_id.trim().is_empty()
+            && matches!(
+                attachment.kind.trim().to_ascii_lowercase().as_str(),
+                "image" | "video" | "animation" | "video_note" | "voice" | "audio"
+            )
+    })
+}
+
 fn collect_history_reply_ancestors(
+    turns: &[HistoryMessage],
     by_id: &HashMap<i32, HistoryMessage>,
     trigger_message_id: i32,
-    max_depth: usize,
 ) -> Vec<HistoryMessage> {
-    if by_id.is_empty() || trigger_message_id == 0 || max_depth == 0 {
+    let Some(trigger) = by_id.get(&trigger_message_id) else {
         return Vec::new();
-    }
-
-    let mut out = Vec::with_capacity(max_depth);
-    let mut current_id = trigger_message_id;
-    while out.len() < max_depth {
-        let Some(current) = by_id.get(&current_id) else {
-            break;
-        };
-        if current.reply_to_id == 0 {
-            break;
-        }
-        let Some(parent) = by_id.get(&current.reply_to_id) else {
-            break;
-        };
-        out.push(parent.clone());
-        current_id = current.reply_to_id;
-    }
-    out.reverse();
-    out
+    };
+    reply_context_ancestor_ids(turns, trigger.reply_to_id)
+        .iter()
+        .rev()
+        .filter_map(|id| by_id.get(id).cloned())
+        .collect()
 }
 
 fn sort_history_messages_by_timeline(
@@ -1021,6 +1039,102 @@ mod tests {
             got.iter().map(|turn| turn.message_id).collect::<Vec<_>>(),
             vec![3, 4]
         );
+    }
+
+    #[test]
+    fn select_history_messages_for_context_keeps_the_reply_root_of_a_new_thread() {
+        let turns = vec![
+            HistoryMessage {
+                message_id: 5,
+                thread_id: 3,
+                text: "trigger".to_owned(),
+                reply_to_id: 3,
+                timestamp: ts(105),
+                ..HistoryMessage::default()
+            },
+            HistoryMessage {
+                message_id: 4,
+                thread_id: 0,
+                text: "outside the thread".to_owned(),
+                timestamp: ts(104),
+                ..HistoryMessage::default()
+            },
+            HistoryMessage {
+                message_id: 3,
+                thread_id: 0,
+                text: "video root".to_owned(),
+                timestamp: ts(103),
+                ..HistoryMessage::default()
+            },
+        ];
+
+        let got = select_llm_history_messages_for_context(&turns, 10, 5, 3);
+
+        assert_eq!(
+            got.iter().map(|turn| turn.message_id).collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    fn reply_chain(length: i32, media: &[i32]) -> Vec<HistoryMessage> {
+        (1..=length)
+            .rev()
+            .map(|message_id| HistoryMessage {
+                message_id,
+                thread_id: if message_id == 1 { 0 } else { 1 },
+                text: format!("message {message_id}"),
+                reply_to_id: message_id - 1,
+                timestamp: ts(i64::from(message_id)),
+                meta: ChatMessageMeta {
+                    attachments: media
+                        .iter()
+                        .filter(|id| **id == message_id)
+                        .map(|id| openplotva_core::ChatAttachment {
+                            kind: "image".to_owned(),
+                            file_unique_id: format!("photo-{id}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..ChatMessageMeta::default()
+                },
+                ..HistoryMessage::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn select_history_messages_for_context_keeps_distant_media_of_the_reply_chain() {
+        let selected = |turns: &[HistoryMessage], trigger| {
+            select_llm_history_messages_for_context(turns, 2, trigger, 1)
+                .iter()
+                .map(|turn| turn.message_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(selected(&reply_chain(12, &[1]), 12), [1, 8, 9, 10, 11]);
+        assert_eq!(
+            selected(&reply_chain(30, &(1..=20).collect::<Vec<_>>()), 30),
+            [13, 14, 15, 16, 17, 18, 19, 20, 26, 27, 28, 29],
+            "only the nearest distant media messages are added"
+        );
+        assert_eq!(selected(&reply_chain(90, &[1]), 90), [86, 87, 88, 89]);
+    }
+
+    #[test]
+    fn reply_ancestors_ignore_tool_entries_and_loops() {
+        let mut turns = reply_chain(4, &[1]);
+        turns.insert(
+            1,
+            HistoryMessage {
+                message_id: 3,
+                kind: MESSAGE_KIND_TOOL_RESPONSE.to_owned(),
+                ..HistoryMessage::default()
+            },
+        );
+        assert_eq!(reply_context_ancestor_ids(&turns, 3), [3, 2, 1]);
+
+        turns.last_mut().expect("root").reply_to_id = 3;
+        assert_eq!(reply_context_ancestor_ids(&turns, 3), [3, 2, 1]);
     }
 
     #[test]

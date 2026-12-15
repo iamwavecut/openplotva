@@ -1,7 +1,14 @@
 //! Dialog input materialization: job params, chat settings, persona, history
 //! merge, memory/shield context, and tool-call history persistence.
 
-use std::{cmp::Ordering, collections::HashSet, fmt, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
+
+use futures_util::{StreamExt as _, stream};
 
 use openplotva_core::{
     ChatMessageMeta, ChatSettings, SENDER_TYPE_CHANNEL, SENDER_TYPE_SAME_CHAT, SENDER_TYPE_USER,
@@ -10,10 +17,11 @@ use openplotva_core::{
 use openplotva_dialog::{
     CapturedMemory, DEFAULT_CONTEXT_HISTORY_LIMIT, DialogContext, DialogInput, DialogMessage,
     DialogUser, HistoryMessage, MESSAGE_KIND_TEXT, MESSAGE_KIND_TOOL_REQUEST,
-    MESSAGE_KIND_TOOL_RESPONSE, MultimodalImage, Persona, PersonaSnapshot, ROLE_MODEL, ROLE_TOOL,
-    ROLE_USER, SettingKv, TurnContextArtifact, daily_persona_for_unix_timestamp,
-    filter_dialog_tool_calls_for_history, is_dialog_history_noise_tool_call_name,
-    normalize_history_message_kind, select_llm_history_messages_for_context,
+    MESSAGE_KIND_TOOL_RESPONSE, MultimodalImage, Persona, PersonaSnapshot, REPLY_CHAIN_MEDIA_DEPTH,
+    REPLY_CHAIN_NEAR_DEPTH, ROLE_MODEL, ROLE_TOOL, ROLE_USER, SettingKv, TurnContextArtifact,
+    daily_persona_for_unix_timestamp, filter_dialog_tool_calls_for_history,
+    is_dialog_history_noise_tool_call_name, normalize_history_message_kind,
+    reply_context_ancestor_ids, select_llm_history_messages_for_context,
 };
 use openplotva_memory::{CARD_STATUS_COMPETING, format_context as format_memory_context};
 use openplotva_shield::{Options as ShieldOptions, SearchRequest as ShieldSearchRequest};
@@ -40,7 +48,7 @@ use super::{
     DialogInputMaterializerFuture, DialogToolCallHistoryFuture,
 };
 
-const DIALOG_REPLY_CHAIN_DEPTH: usize = 4;
+const REPLY_MEDIA_CONCURRENCY: usize = 4;
 
 pub trait DialogToolCallHistoryStore {
     /// Error returned by concrete storage.
@@ -450,7 +458,7 @@ impl PostgresDialogInputMaterializer {
         if let Some(vision) = self.vision.as_ref() {
             input = vision.materialize_dialog_vision_input(input, now).await;
         }
-        self.materialize_reply_media(&mut input, now).await;
+        materialize_reply_media(&mut input, self.asr.as_deref(), self.vision.as_deref(), now).await;
         input.context_capture = Some(turn_context_artifact(&input, &settings, captured_memories));
         Ok(input)
     }
@@ -484,71 +492,6 @@ impl PostgresDialogInputMaterializer {
             });
         }
         Ok(())
-    }
-
-    async fn materialize_reply_media(&self, input: &mut DialogInput, now: OffsetDateTime) {
-        let mut ancestor_ids = Vec::new();
-        let mut current_id = input.message.reply_to_id;
-        while current_id != 0 && ancestor_ids.len() < DIALOG_REPLY_CHAIN_DEPTH {
-            if ancestor_ids.contains(&current_id) {
-                break;
-            }
-            ancestor_ids.push(current_id);
-            current_id = input
-                .history
-                .iter()
-                .find(|message| message.message_id == current_id)
-                .map(|message| message.reply_to_id)
-                .unwrap_or_default();
-        }
-
-        for message_id in ancestor_ids {
-            let Some(index) = input
-                .history
-                .iter()
-                .position(|message| message.message_id == message_id)
-            else {
-                continue;
-            };
-            if input.history[index].meta.attachments.is_empty() {
-                continue;
-            }
-            let history_message = input.history[index].clone();
-            let history_text = history_message.text;
-            let mut media_input = DialogInput {
-                context: input.context.clone(),
-                user: input.user.clone(),
-                message: DialogMessage {
-                    id: history_message.message_id,
-                    text: history_text.clone(),
-                    normalized: history_text,
-                    original_text: history_message.original_text,
-                    timestamp: history_message.timestamp,
-                    reply_to_id: history_message.reply_to_id,
-                    reply_to_name: history_message.reply_to_name,
-                    meta: history_message.meta,
-                },
-                timestamp: Some(now),
-                ..DialogInput::default()
-            };
-            if let Some(asr) = self.asr.as_ref() {
-                media_input = asr.materialize_dialog_asr_input(media_input, now).await;
-            }
-            if let Some(vision) = self.vision.as_ref() {
-                media_input = vision
-                    .materialize_dialog_vision_input(media_input, now)
-                    .await;
-            }
-            input.history[index].text = media_input.message.text;
-            input.history[index].original_text = media_input.message.original_text;
-            input.history[index].meta = media_input.message.meta;
-            for image in media_input.multimodal_images {
-                if multimodal_image_already_present(&input.multimodal_images, &image) {
-                    continue;
-                }
-                input.multimodal_images.push(image);
-            }
-        }
     }
 
     async fn load_settings(&self, chat_id: i64) -> ChatSettings {
@@ -665,17 +608,6 @@ impl PostgresDialogInputMaterializer {
             .map_err(|error| DialogInputMaterializationError::History {
                 message: format!("chat {} tail: {error}", params.chat_id),
             })?;
-
-        let reply_payloads = self
-            .load_reply_chain_payloads(
-                params.chat_id,
-                params.message_id,
-                chat_cutoff,
-                thread_id,
-                thread_cutoff,
-            )
-            .await?;
-        chat_payloads.extend(reply_payloads);
         let thread_payloads = if thread_id == 0 {
             Vec::new()
         } else {
@@ -692,6 +624,24 @@ impl PostgresDialogInputMaterializer {
                     message: format!("chat {} thread {thread_id}: {error}", params.chat_id),
                 })?
         };
+        let loaded_replies = chat_payloads
+            .iter()
+            .chain(&thread_payloads)
+            .filter_map(|payload| history_message_from_payload(payload, self.bot.id))
+            .filter(|message| normalize_history_message_kind(message) == MESSAGE_KIND_TEXT)
+            .map(|message| (message.message_id, message.reply_to_id))
+            .collect();
+        let reply_payloads = self
+            .load_reply_chain_payloads(
+                params.chat_id,
+                params.message_id,
+                chat_cutoff,
+                thread_id,
+                thread_cutoff,
+                &loaded_replies,
+            )
+            .await?;
+        chat_payloads.extend(reply_payloads);
 
         Ok(merge_dialog_history_payloads(
             &chat_payloads,
@@ -707,13 +657,20 @@ impl PostgresDialogInputMaterializer {
         chat_cutoff: OffsetDateTime,
         thread_id: i32,
         thread_cutoff: OffsetDateTime,
+        loaded_replies: &HashMap<i32, i32>,
     ) -> Result<Vec<Vec<u8>>, DialogInputMaterializationError> {
         let mut payloads = Vec::new();
         let mut current_id = message_id;
         let mut seen = HashSet::new();
-        for _ in 0..=DIALOG_REPLY_CHAIN_DEPTH {
+        for depth in 0..=REPLY_CHAIN_MEDIA_DEPTH {
             if current_id == 0 || !seen.insert(current_id) {
                 break;
+            }
+            if depth > REPLY_CHAIN_NEAR_DEPTH
+                && let Some(reply_to_id) = loaded_replies.get(&current_id)
+            {
+                current_id = *reply_to_id;
+                continue;
             }
             let current_payloads = self
                 .history
@@ -933,6 +890,19 @@ pub(crate) fn canonical_dialog_job_params(
             .as_str()
             .unwrap_or_default()
             .to_owned();
+    }
+    // Stored history keeps only quoted images and audio; the job has every quoted file.
+    for quoted in dialog_meta_from_value(&scheduled.meta).attachments {
+        if quoted.source == "quoted"
+            && !quoted.file_unique_id.is_empty()
+            && !message
+                .meta
+                .attachments
+                .iter()
+                .any(|stored| stored.file_unique_id == quoted.file_unique_id)
+        {
+            message.meta.attachments.push(quoted);
+        }
     }
     let mut params = scheduled.clone();
     params.message_text = message.text;
@@ -1467,6 +1437,77 @@ fn history_message_key(message: &HistoryMessage) -> String {
     String::new()
 }
 
+/// Recognise the media of the reply chain, so the model gets descriptions and transcripts.
+async fn materialize_reply_media(
+    input: &mut DialogInput,
+    asr: Option<&dyn DialogAsrInputMaterializer>,
+    vision: Option<&dyn DialogVisionInputMaterializer>,
+    now: OffsetDateTime,
+) {
+    let mut jobs = Vec::new();
+    for (depth, message_id) in reply_context_ancestor_ids(&input.history, input.message.reply_to_id)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(index) = input.history.iter().position(|message| {
+            message.message_id == message_id
+                && normalize_history_message_kind(message) == MESSAGE_KIND_TEXT
+        }) else {
+            continue;
+        };
+        let message = input.history[index].clone();
+        if message.meta.attachments.is_empty() {
+            continue;
+        }
+        let near = depth < REPLY_CHAIN_NEAR_DEPTH;
+        let vision = vision.filter(|_| near || message.meta.vision_description.trim().is_empty());
+        let mut media = DialogInput {
+            context: input.context.clone(),
+            user: input.user.clone(),
+            message: DialogMessage {
+                id: message.message_id,
+                text: message.text.clone(),
+                normalized: message.text,
+                original_text: message.original_text,
+                timestamp: message.timestamp,
+                reply_to_id: message.reply_to_id,
+                reply_to_name: message.reply_to_name,
+                meta: message.meta,
+            },
+            timestamp: Some(now),
+            ..DialogInput::default()
+        };
+        jobs.push(async move {
+            if let Some(asr) = asr {
+                media = asr.materialize_dialog_asr_input(media, now).await;
+            }
+            if let Some(vision) = vision {
+                media = vision.materialize_dialog_vision_input(media, now).await;
+            }
+            // Distant pictures reach the model as descriptions only.
+            if !near {
+                media.multimodal_images.clear();
+            }
+            (index, media)
+        });
+    }
+
+    let results = stream::iter(jobs)
+        .buffered(REPLY_MEDIA_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    for (index, media) in results {
+        input.history[index].text = media.message.text;
+        input.history[index].original_text = media.message.original_text;
+        input.history[index].meta = media.message.meta;
+        for image in media.multimodal_images {
+            if !multimodal_image_already_present(&input.multimodal_images, &image) {
+                input.multimodal_images.push(image);
+            }
+        }
+    }
+}
+
 fn multimodal_image_already_present(
     existing: &[MultimodalImage],
     candidate: &MultimodalImage,
@@ -1586,6 +1627,60 @@ mod context_artifact_tests {
     }
 
     #[test]
+    fn canonical_trigger_keeps_quoted_media_that_history_does_not_store() {
+        let attachment = |kind: &str, source: &str, id: &str| openplotva_core::ChatAttachment {
+            kind: kind.to_owned(),
+            source: source.to_owned(),
+            file_unique_id: id.to_owned(),
+            ..Default::default()
+        };
+        let scheduled = DialogJobParams {
+            chat_id: -100,
+            message_id: 7,
+            user_id: 42,
+            user_full_name: "User".into(),
+            message_text: "make a new video from this one".into(),
+            original_text: String::new(),
+            meta: serde_json::to_value(ChatMessageMeta {
+                attachments: vec![
+                    attachment("image", "message", "replaced-by-an-edit"),
+                    attachment("image", "quoted", "photo"),
+                    attachment("video", "quoted", "video"),
+                ],
+                ..Default::default()
+            })
+            .expect("scheduled meta"),
+            max_output_tokens: 321,
+            thread_id: Some(3),
+        };
+
+        let canonical = canonical_dialog_job_params(
+            &scheduled,
+            HistoryMessage {
+                user_id: 42,
+                text: "make a new video from this one".into(),
+                meta: ChatMessageMeta {
+                    attachments: vec![attachment("image", "quoted", "photo")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let input = dialog_input_from_job_params_at(&canonical, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            input
+                .message
+                .meta
+                .attachments
+                .iter()
+                .map(|item| (item.kind.as_str(), item.file_unique_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("image", "photo"), ("video", "video")]
+        );
+    }
+
+    #[test]
     fn membership_gate_distinguishes_unknown_restricted_and_departed_users() {
         let member = |status: &str, is_member| openplotva_storage::ChatMemberRecord {
             status: status.to_owned(),
@@ -1633,6 +1728,93 @@ mod context_artifact_tests {
         assert_eq!(canonical.user_full_name, "Current");
         assert_eq!(canonical.thread_id, Some(99));
         assert_eq!(canonical.max_output_tokens, 321);
+    }
+
+    #[derive(Debug, Default)]
+    struct VisionStub {
+        read: std::sync::Mutex<Vec<i32>>,
+    }
+
+    impl DialogVisionInputMaterializer for VisionStub {
+        fn materialize_dialog_vision_input<'a>(
+            &'a self,
+            mut input: DialogInput,
+            _now: OffsetDateTime,
+        ) -> crate::vision::DialogVisionInputFuture<'a> {
+            let id = input.message.id;
+            self.read.lock().expect("read").push(id);
+            input.message.meta.vision_description = format!("picture {id}");
+            input.multimodal_images.push(MultimodalImage {
+                file_unique_id: format!("photo-{id}"),
+                label: format!("message_{id}_image_1"),
+                ..MultimodalImage::default()
+            });
+            Box::pin(async move { input })
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_media_reads_distant_undescribed_pictures_past_tool_entries() {
+        let message = |id: i32, description: Option<&str>| HistoryMessage {
+            message_id: id,
+            reply_to_id: id - 1,
+            text: format!("message {id}"),
+            meta: ChatMessageMeta {
+                vision_description: description.unwrap_or_default().to_owned(),
+                attachments: description
+                    .iter()
+                    .map(|_| openplotva_core::ChatAttachment {
+                        kind: "image".to_owned(),
+                        source: "message".to_owned(),
+                        file_unique_id: format!("photo-{id}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..ChatMessageMeta::default()
+            },
+            ..HistoryMessage::default()
+        };
+        let mut input = DialogInput::default();
+        input.message.id = 11;
+        input.message.reply_to_id = 10;
+        input.history = vec![
+            message(10, None),
+            HistoryMessage {
+                message_id: 9,
+                kind: MESSAGE_KIND_TOOL_RESPONSE.to_owned(),
+                ..HistoryMessage::default()
+            },
+            message(9, Some("")),
+            message(8, None),
+            message(7, None),
+            message(6, None),
+            message(5, None),
+            message(4, Some("already described")),
+            message(3, None),
+            message(2, Some("")),
+        ];
+        let vision = VisionStub::default();
+
+        materialize_reply_media(&mut input, None, Some(&vision), OffsetDateTime::UNIX_EPOCH).await;
+
+        let mut read = vision.read.into_inner().expect("read");
+        read.sort_unstable();
+        assert_eq!(read, [2, 9]);
+        let described = input
+            .history
+            .iter()
+            .filter(|message| !message.meta.vision_description.is_empty())
+            .map(|message| message.meta.vision_description.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(described, ["picture 9", "already described", "picture 2"]);
+        assert_eq!(
+            input
+                .multimodal_images
+                .iter()
+                .map(|image| image.file_unique_id.as_str())
+                .collect::<Vec<_>>(),
+            ["photo-9"]
+        );
     }
 
     #[test]

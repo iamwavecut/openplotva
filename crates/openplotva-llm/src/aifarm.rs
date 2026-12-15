@@ -11496,6 +11496,49 @@ mod tests {
     }
 
     #[test]
+    fn a_recognised_video_reaches_the_prompt_of_the_first_reply_to_it()
+    -> Result<(), AifarmMessageError> {
+        let mut input = base_input();
+        input.context.thread_id = Some(40);
+        input.message.id = 42;
+        input.message.reply_to_id = 40;
+        input.history = vec![
+            HistoryMessage {
+                message_id: 42,
+                thread_id: 40,
+                reply_to_id: 40,
+                text: "make a new video from this one".to_owned(),
+                ..HistoryMessage::default()
+            },
+            HistoryMessage {
+                message_id: 40,
+                text: "look".to_owned(),
+                meta: ChatMessageMeta {
+                    vision_description: "message_40_video_1: a heron steals a sandwich".to_owned(),
+                    attachments: vec![ChatAttachment {
+                        kind: "video".to_owned(),
+                        source: "message".to_owned(),
+                        file_unique_id: "heron".to_owned(),
+                        ..ChatAttachment::default()
+                    }],
+                    ..ChatMessageMeta::default()
+                },
+                ..HistoryMessage::default()
+            },
+        ];
+
+        let messages = super::build_default_initial_messages(&input)?;
+        let prompt = &messages.last().expect("user message").content;
+
+        assert!(prompt.contains("a heron steals a sandwich"), "{prompt}");
+        assert!(
+            prompt.contains("<file_id>message_40_video_1</file_id>"),
+            "{prompt}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn session_history_uses_shared_context_limit() {
         let now = at(12, 0);
         let mut input = base_input();

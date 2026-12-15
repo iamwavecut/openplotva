@@ -3837,6 +3837,7 @@ struct SessionToolboxStub {
     web_search_queries: Mutex<Vec<String>>,
     web_search_result: Mutex<Option<openplotva_dialog::ToolResult>>,
     understand_media_refs: Mutex<Vec<String>>,
+    understand_media_result: Mutex<Option<openplotva_dialog::ToolResult>>,
     draw_requests: Mutex<Vec<openplotva_dialog::DrawRequest>>,
     draw_result: Mutex<Option<openplotva_dialog::ToolResult>>,
     song_result: Mutex<Option<openplotva_dialog::ToolResult>>,
@@ -3932,14 +3933,18 @@ impl openplotva_dialog::DialogToolbox for SessionToolboxStub {
             .lock()
             .expect("media refs")
             .push(request.file_id);
-        Box::pin(async {
-            Ok(openplotva_dialog::ToolResult {
+        let result = self
+            .understand_media_result
+            .lock()
+            .expect("media result")
+            .clone()
+            .unwrap_or_else(|| openplotva_dialog::ToolResult {
                 status: "ok".to_owned(),
                 message: "media understood".to_owned(),
                 data: Some(serde_json::json!({"file_unique_id": "media-unique"})),
                 ..openplotva_dialog::ToolResult::default()
-            })
-        })
+            });
+        Box::pin(async move { Ok(result) })
     }
 
     fn draw_image<'a>(
@@ -5435,6 +5440,301 @@ async fn session_reuses_understand_media_result_by_resolved_unique_id() -> Resul
             .as_slice(),
         ["message_77_video_1"]
     );
+    Ok(())
+}
+
+fn recorded_error_codes(report: &DialogJobWorkerReport) -> Vec<(&str, Option<&str>)> {
+    report
+        .session_tool_calls
+        .iter()
+        .map(|call| {
+            (
+                call.name.as_str(),
+                call.output
+                    .as_ref()
+                    .and_then(|output| output["error"]["code"].as_str()),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn generation_waits_for_media_read_in_the_same_reply() -> Result<(), Box<dyn Error>> {
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    let queue = InMemoryTaskQueue::new();
+    queue.assign(
+        DIALOG_AIFARM_QUEUE_NAME,
+        new_dialog_job_at(dialog_params("нарисуй по сюжету этого видео"), now),
+    );
+    let read = || {
+        (
+            "read",
+            openplotva_dialog::ToolStep {
+                step: openplotva_dialog::STEP_UNDERSTAND_MEDIA.to_owned(),
+                file_id: "message_77_video_1".to_owned(),
+                ..openplotva_dialog::ToolStep::default()
+            },
+        )
+    };
+    let draw = |id, prompt: &str| {
+        (
+            id,
+            openplotva_dialog::ToolStep {
+                step: openplotva_dialog::STEP_DRAW_IMAGE.to_owned(),
+                prompt: prompt.to_owned(),
+                caption: "Сюжет видео".to_owned(),
+                ..openplotva_dialog::ToolStep::default()
+            },
+        )
+    };
+    let provider = StepProviderStub::with_steps(vec![
+        Ok(step_tools(
+            "",
+            vec![read(), draw("draw-blind", "[description of the video]")],
+        )),
+        Ok(step_tools(
+            "",
+            vec![read(), draw("draw-informed", "A person enters a room")],
+        )),
+        Ok(step_text("Человек входит в комнату.")),
+    ]);
+    let toolbox = Arc::new(SessionToolboxStub::with_queued_draw("41"));
+    let wiring = session_wiring(toolbox.clone(), None);
+    let effects = EffectsStub::default();
+    let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+        crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+        None,
+    );
+
+    let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+        &queue,
+        &provider,
+        &effects,
+        &BasicDialogInputMaterializer,
+        &NoopDialogToolCallHistoryStore,
+        session_options(now, &outcomes, &wiring),
+    )
+    .await;
+
+    assert!(report.completed, "{report:?}");
+    assert_eq!(
+        recorded_error_codes(&report),
+        [
+            ("understand_media", None),
+            ("draw_image", Some("generation_waits_for_media")),
+            ("understand_media", None),
+            ("draw_image", None),
+        ]
+    );
+    let draws = toolbox.draw_requests.lock().expect("draws");
+    assert_eq!(
+        draws
+            .iter()
+            .map(|draw| draw.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["A person enters a room"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_never_starts_beside_a_failed_media_read() -> Result<(), Box<dyn Error>> {
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    let queue = InMemoryTaskQueue::new();
+    queue.assign(
+        DIALOG_AIFARM_QUEUE_NAME,
+        new_dialog_job_at(dialog_params("сделай новое видео по сюжету этого"), now),
+    );
+    let blind_batch = || {
+        step_tools(
+            "",
+            vec![
+                (
+                    "read",
+                    openplotva_dialog::ToolStep {
+                        step: openplotva_dialog::STEP_UNDERSTAND_MEDIA.to_owned(),
+                        file_id: "video_id_placeholder".to_owned(),
+                        ..openplotva_dialog::ToolStep::default()
+                    },
+                ),
+                (
+                    "video",
+                    openplotva_dialog::ToolStep {
+                        step: openplotva_dialog::STEP_MAKE_VIDEO.to_owned(),
+                        prompt: "[Detailed description of the video content]".to_owned(),
+                        caption: "Новое видео".to_owned(),
+                        ..openplotva_dialog::ToolStep::default()
+                    },
+                ),
+            ],
+        )
+    };
+    let provider = StepProviderStub::with_steps(vec![
+        Ok(blind_batch()),
+        Ok(blind_batch()),
+        Ok(step_text("Пришли само видео.")),
+    ]);
+    let toolbox = SessionToolboxStub::default();
+    *toolbox
+        .understand_media_result
+        .lock()
+        .expect("media result") = Some(openplotva_dialog::ToolResult::failed(
+        "media_ref_not_found",
+        "telegram file not found",
+    ));
+    let wiring = session_wiring(Arc::new(toolbox), None);
+    let effects = EffectsStub::default();
+    let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+        crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+        None,
+    );
+
+    let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+        &queue,
+        &provider,
+        &effects,
+        &BasicDialogInputMaterializer,
+        &NoopDialogToolCallHistoryStore,
+        session_options(now, &outcomes, &wiring),
+    )
+    .await;
+
+    assert!(report.completed, "{report:?}");
+    assert_eq!(
+        recorded_error_codes(&report),
+        [
+            ("understand_media", Some("media_ref_not_found")),
+            ("make_video", Some("generation_waits_for_media")),
+            ("understand_media", Some("media_ref_not_found")),
+            ("make_video", Some("generation_waits_for_media")),
+        ]
+    );
+    assert_eq!(effects.sent()[0].1, "Пришли само видео.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_undescribed_history_picture_is_read_before_it_is_edited() -> Result<(), Box<dyn Error>>
+{
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    let named = || vec!["message_50_image_1".to_owned()];
+    for (description, file_ids, expected_codes, expected_reads) in [
+        (
+            "",
+            named(),
+            vec![
+                ("draw_image", Some("reference_read_first")),
+                ("draw_image", None),
+            ],
+            vec!["old-photo"],
+        ),
+        (
+            "",
+            Vec::new(),
+            vec![
+                ("draw_image", Some("reference_read_first")),
+                ("draw_image", None),
+            ],
+            vec!["old-photo"],
+        ),
+        (
+            "message_50_image_1: a red fox",
+            named(),
+            vec![("draw_image", None)],
+            vec![],
+        ),
+    ] {
+        let queue = InMemoryTaskQueue::new();
+        let mut params = dialog_params("нарисуй ту картинку зимой");
+        params.meta = serde_json::json!({
+            "requested_tool": "draw_image",
+            "vision_description": "a blue hat",
+            "attachments": [{
+                "kind": "image",
+                "source": "message",
+                "file_unique_id": "new-photo",
+                "media_group_id": "album",
+            }],
+        });
+        queue.assign(DIALOG_AIFARM_QUEUE_NAME, new_dialog_job_at(params, now));
+        let draw = || {
+            Ok(step_tools(
+                "",
+                vec![(
+                    "draw",
+                    openplotva_dialog::ToolStep {
+                        step: openplotva_dialog::STEP_DRAW_IMAGE.to_owned(),
+                        prompt: "The same scene in winter".to_owned(),
+                        caption: "Зима".to_owned(),
+                        file_ids: file_ids.clone(),
+                        ..openplotva_dialog::ToolStep::default()
+                    },
+                )],
+            ))
+        };
+        let provider = StepProviderStub::with_steps(vec![draw(), draw()]);
+        let toolbox = Arc::new(SessionToolboxStub::with_queued_draw("41"));
+        *toolbox
+            .understand_media_result
+            .lock()
+            .expect("media result") = Some(openplotva_dialog::ToolResult {
+            status: "ok".to_owned(),
+            data: Some(serde_json::json!({
+                "file_unique_id": "old-photo",
+                "visual_description": "a red fox",
+            })),
+            ..openplotva_dialog::ToolResult::default()
+        });
+        let wiring = session_wiring(toolbox.clone(), None);
+        let effects = EffectsStub::default();
+        let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+            crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+            None,
+        );
+        let materializer = MaterializerStub::with_history(vec![HistoryMessage {
+            message_id: 50,
+            meta: openplotva_core::ChatMessageMeta {
+                vision_description: description.to_owned(),
+                attachments: vec![openplotva_core::ChatAttachment {
+                    kind: "image".to_owned(),
+                    source: "message".to_owned(),
+                    file_unique_id: "old-photo".to_owned(),
+                    media_group_id: "album".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..HistoryMessage::default()
+        }]);
+
+        let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+            &queue,
+            &provider,
+            &effects,
+            &materializer,
+            &NoopDialogToolCallHistoryStore,
+            session_options(now, &outcomes, &wiring),
+        )
+        .await;
+
+        assert!(report.completed, "{report:?}");
+        assert_eq!(recorded_error_codes(&report), expected_codes);
+        assert_eq!(
+            *toolbox.understand_media_refs.lock().expect("media refs"),
+            expected_reads
+        );
+        assert_eq!(toolbox.draw_requests.lock().expect("draws").len(), 1);
+        if description.is_empty() {
+            let output = report.session_tool_calls[0].output.as_ref();
+            assert_eq!(
+                output.expect("gate output")["data"]["media"][0]["visual_description"],
+                "a red fox"
+            );
+        }
+        for request in provider.requests() {
+            assert_eq!(request.required_tool.as_deref(), Some("draw_image"));
+        }
+    }
     Ok(())
 }
 
