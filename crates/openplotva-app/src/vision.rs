@@ -1449,6 +1449,10 @@ fn media_analysis_route(attachment: &ChatAttachment) -> MediaAnalysisRoute {
     if mime.starts_with("image/") || matches!(kind.as_str(), "image" | "photo") {
         return MediaAnalysisRoute::Visual;
     }
+    // Telegram sends no MIME type for stickers.
+    if kind == "sticker" && mime.is_empty() {
+        return MediaAnalysisRoute::Visual;
+    }
     MediaAnalysisRoute::Unsupported
 }
 
@@ -2169,6 +2173,7 @@ mod tests {
             route("document", "video/webm"),
             MediaAnalysisRoute::VisualAndAudio
         );
+        assert_eq!(route("sticker", ""), MediaAnalysisRoute::Visual);
         assert_eq!(
             route("sticker", "application/x-tgsticker"),
             MediaAnalysisRoute::Unsupported

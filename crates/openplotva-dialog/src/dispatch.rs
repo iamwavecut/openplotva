@@ -11,8 +11,9 @@ use crate::{
     RatesRequest, STEP_CANCEL_DRAWING, STEP_CHAT_HISTORY_SUMMARY, STEP_CRAWL_URL,
     STEP_CURRENCY_RATES, STEP_DRAW_IMAGE, STEP_GENERATE_SONG, STEP_HISTORY_SEARCH, STEP_MAKE_MOVIE,
     STEP_MAKE_VIDEO, STEP_QUEUE_STATUS, STEP_RUN_PYTHON, STEP_TRANSLATE_TEXT,
-    STEP_UNDERSTAND_MEDIA, STEP_WEB_SEARCH, STEP_YOUTUBE_SUMMARY, SongRequest, ToolContext,
-    ToolError, ToolResult, ToolStep, ToolboxError, VideoRequest, VisionRequest,
+    STEP_UNDERSTAND_MEDIA, STEP_WEB_SEARCH, STEP_YOUTUBE_SEARCH, STEP_YOUTUBE_SUMMARY, SongRequest,
+    ToolContext, ToolError, ToolResult, ToolStep, ToolboxError, VideoRequest, VisionRequest,
+    YouTubeRequest,
 };
 
 /// Longest explicit draw request, in words, that is shown as the caption unchanged.
@@ -188,7 +189,23 @@ pub async fn dispatch_dialog_tool(
                     "Call youtube_summary again with the YouTube link in the video argument. If the dialog has no link, ask the user for it.",
                 )));
             }
-            toolbox.youtube_summary(step.video.clone()).await
+            toolbox
+                .youtube_summary(YouTubeRequest {
+                    video: step.video.clone(),
+                    comments: step.comments,
+                })
+                .await
+        }
+        STEP_YOUTUBE_SEARCH => {
+            let query = step.query.trim();
+            if query.is_empty() {
+                return Ok(ToolResult::failed(ToolError::retryable(
+                    "youtube_search_query_empty",
+                    "Nothing was searched: the query argument is empty.",
+                    "Call youtube_search again with the words to look for in the query argument.",
+                )));
+            }
+            toolbox.youtube_search(query.to_owned()).await
         }
         STEP_QUEUE_STATUS => toolbox.queue_status(meta.user_id).await,
         STEP_CANCEL_DRAWING => toolbox.cancel_drawing(meta.user_id, meta.chat_id).await,

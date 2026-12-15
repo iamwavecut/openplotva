@@ -10,7 +10,7 @@ use openplotva_dialog::{ToolContext, ToolError, ToolResult, ToolboxError};
 use crate::{
     deepseek::DeepSeekError, history_summary::HistorySummaryInputError,
     history_summary::HistorySummaryServiceError, serper::SerperError, vision::VisionDescribeError,
-    youtube::YouTubeSummaryError,
+    youtube::YouTubeSummaryError, youtube_farm::YouTubeFarmError,
 };
 
 const LISTED_MEDIA_HANDLES: usize = 12;
@@ -190,7 +190,6 @@ pub(crate) fn crawl_url(url: &str, error: &ToolboxError) -> ToolResult {
 }
 
 pub(crate) fn youtube_summary(video: &str, error: &ToolboxError) -> ToolResult {
-    const OFFER_SEARCH: &str = "Do not call youtube_summary for this video again. Tell the user this cause, and do not guess what the video says. You can look for articles or descriptions of it with web_search.";
     let Some(error) = error.downcast_ref::<YouTubeSummaryError>() else {
         return internal_fault("youtube_summary_failed", "The video was not read", error);
     };
@@ -200,36 +199,19 @@ pub(crate) fn youtube_summary(video: &str, error: &ToolboxError) -> ToolResult {
             format!("{video:?} is neither a YouTube link nor an 11-character video ID."),
             "Call youtube_summary again with the YouTube link copied from the dialog. This tool does not read videos on other sites: use crawl_url for their pages, and understand_media for a video sent to the chat.",
         ),
-        YouTubeSummaryError::NoTranscriptForLanguages => ToolError::permanent(
-            "youtube_no_captions_in_language",
-            "The video has subtitles, but neither Russian nor English ones. The summary is built only from these.",
-            OFFER_SEARCH,
-        ),
-        YouTubeSummaryError::NoCaptions => ToolError::permanent(
-            "youtube_no_captions",
-            "The video has no subtitles. The summary is built from subtitles: the bot does not watch or listen to YouTube videos.",
-            OFFER_SEARCH,
-        ),
-        YouTubeSummaryError::SignInRequired { bot_check: true } => ToolError::permanent(
-            "youtube_blocked_bot",
-            "YouTube refused to give the video to the bot: it wants a sign-in to prove that the request does not come from a program. This is YouTube's limit for the bot's server. The video itself is most likely fine and can have subtitles.",
-            "Do not call youtube_summary again in this turn: YouTube will refuse again. Do not say that the video has no subtitles or does not exist. Tell the user that YouTube does not let the bot read videos right now. You can look for articles or descriptions of the video with web_search, or offer to summarise its text if the user pastes it.",
-        ),
-        YouTubeSummaryError::SignInRequired { bot_check: false } => ToolError::permanent(
-            "youtube_sign_in_required",
-            "YouTube shows this video only after a sign-in: the video is private or has an age limit. The bot has no YouTube account.",
-            OFFER_SEARCH,
-        ),
-        YouTubeSummaryError::Unplayable { reason } => ToolError::permanent(
-            "youtube_video_unavailable",
-            if reason.is_empty() {
-                "YouTube does not play this video: it was removed, has not started yet, or is closed for the bot's region.".to_owned()
-            } else {
-                format!("YouTube does not play this video. Its explanation: {reason:?}.")
-            },
-            OFFER_SEARCH,
-        ),
-        YouTubeSummaryError::Transcript(_)
+        YouTubeSummaryError::Farm(YouTubeFarmError::Refused { code, message }) => {
+            match youtube_refusal(code, message) {
+                Some(refusal) => refusal,
+                None => {
+                    return internal_fault(
+                        "youtube_summary_failed",
+                        "The video was not read",
+                        error,
+                    );
+                }
+            }
+        }
+        YouTubeSummaryError::Farm(YouTubeFarmError::Unreachable(_))
         | YouTubeSummaryError::MissingGoogleAiKey
         | YouTubeSummaryError::Prompt(_)
         | YouTubeSummaryError::Http(_)
@@ -237,6 +219,73 @@ pub(crate) fn youtube_summary(video: &str, error: &ToolboxError) -> ToolResult {
             return internal_fault("youtube_summary_failed", "The video was not read", error);
         }
     })
+}
+
+/// Refusals of the farm's `youtube-api`; `message` is YouTube's own explanation.
+fn youtube_refusal(code: &str, message: &str) -> Option<ToolError> {
+    const OFFER_SEARCH: &str = "Do not call youtube_summary for this video again. Tell the user this cause, and do not guess what the video says. You can look for articles or descriptions of it with web_search.";
+    const YOUTUBE_REFUSES_BOT: &str = "Do not call the YouTube tools again in this turn: YouTube will refuse again. Do not say that the video has no subtitles or does not exist. Tell the user that YouTube does not let the bot in right now and that it is worth trying in an hour. You can use web_search instead.";
+    Some(match code {
+        "bot_check" => ToolError::permanent(
+            "youtube_blocked_bot",
+            "YouTube refused the bot: it wants a sign-in to prove that the request does not come from a program. The video itself is most likely fine.",
+            YOUTUBE_REFUSES_BOT,
+        ),
+        "rate_limited" => ToolError::permanent(
+            "youtube_rate_limited",
+            "YouTube refused the bot: too many requests came from it. The video itself is most likely fine.",
+            YOUTUBE_REFUSES_BOT,
+        ),
+        "private" => ToolError::permanent(
+            "youtube_video_private",
+            "The video is private: only people invited by its author can watch it.",
+            OFFER_SEARCH,
+        ),
+        "members_only" => ToolError::permanent(
+            "youtube_members_only",
+            "The video is open only to paying members of the channel. The bot has no YouTube account.",
+            OFFER_SEARCH,
+        ),
+        "age_restricted" => ToolError::permanent(
+            "youtube_age_restricted",
+            "YouTube shows this video only after a sign-in that confirms the viewer's age. The bot has no YouTube account.",
+            OFFER_SEARCH,
+        ),
+        "region_blocked" => ToolError::permanent(
+            "youtube_region_blocked",
+            "The author closed this video for the country the bot connects from. Users in other countries can have access.",
+            OFFER_SEARCH,
+        ),
+        "unavailable" | "not_started" => ToolError::permanent(
+            "youtube_video_unavailable",
+            format!("YouTube does not play this video. Its explanation: {message:?}."),
+            OFFER_SEARCH,
+        ),
+        "timeout" | "busy" => ToolError::permanent(
+            "youtube_timeout",
+            "YouTube did not answer in time. The video itself is most likely fine.",
+            "Do not call the YouTube tools again in this turn. Tell the user that YouTube answers slowly now and that the request can be repeated in a few minutes.",
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn youtube_search(error: &ToolboxError) -> ToolResult {
+    if let Some(YouTubeSummaryError::Farm(YouTubeFarmError::Refused { code, message })) =
+        error.downcast_ref::<YouTubeSummaryError>()
+        && let Some(refusal) = youtube_refusal(code, message)
+    {
+        return ToolResult::failed(refusal);
+    }
+    internal_fault("youtube_search_failed", "YouTube was not searched", error)
+}
+
+pub(crate) fn youtube_search_empty(query: &str) -> ToolResult {
+    ToolResult::failed(ToolError::retryable(
+        "youtube_search_empty",
+        format!("YouTube found no videos for {query:?}."),
+        "Call youtube_search again with fewer or other words. If that finds nothing either, tell the user so and do not make up links.",
+    ))
 }
 
 pub(crate) fn chat_history_summary(error: &ToolboxError) -> ToolResult {
@@ -307,6 +356,13 @@ pub(crate) fn understand_media(
                 "unsupported_video_codec",
                 "The picture track of this video is stored in the AV1 format, which the bot's recogniser cannot decode.",
                 "Do not call understand_media for this file again. Tell the user that the bot cannot see this video because of its AV1 format, and ask for a screenshot or for a copy in the usual H.264 format.",
+            )
+        }
+        VisionDescribeError::Caption { message } if message.contains("unsupported image data") => {
+            ToolError::permanent(
+                "unsupported_media",
+                "The bot cannot look at this file: it is not a picture the bot can decode. Most often it is a vector-animated sticker.",
+                "Do not call understand_media for this file again. Tell the user that the bot does not see animated stickers, and ask for a screenshot or an ordinary picture.",
             )
         }
         VisionDescribeError::Storage { .. } | VisionDescribeError::Caption { .. } => {
@@ -463,6 +519,18 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_sticker_is_named_as_such_and_not_as_a_fault() {
+        let error: ToolboxError = Box::new(VisionDescribeError::Caption {
+            message: "build vision data URL: unsupported image data".to_owned(),
+        });
+        let error = understand_media(&ToolContext::default(), "message_1_sticker_1", &error)
+            .error
+            .expect("failure");
+        assert_eq!(error.code, "unsupported_media");
+        assert!(error.reason.contains("vector-animated"), "{}", error.reason);
+    }
+
+    #[test]
     fn a_refused_page_is_told_apart_from_a_missing_one() {
         let refused = crawl(SerperError::CrawlStatus(403));
         assert_eq!(refused.code, "crawl_url_access_denied");
@@ -533,7 +601,13 @@ mod tests {
                 &(Box::new(failure) as ToolboxError),
             ))
         };
-        let blocked = youtube(YouTubeSummaryError::SignInRequired { bot_check: true });
+        let refused = |code: &str, message: &str| {
+            youtube(YouTubeSummaryError::Farm(YouTubeFarmError::Refused {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            }))
+        };
+        let blocked = refused("bot_check", "Sign in to confirm you’re not a bot.");
         assert_eq!(blocked.code, "youtube_blocked_bot");
         assert!(!blocked.retryable);
         assert!(
@@ -541,16 +615,18 @@ mod tests {
                 .next_step
                 .contains("Do not say that the video has no subtitles")
         );
-
-        assert_eq!(
-            youtube(YouTubeSummaryError::NoCaptions).code,
-            "youtube_no_captions"
-        );
-        let removed = youtube(YouTubeSummaryError::Unplayable {
-            reason: "Video unavailable".to_owned(),
-        });
+        let removed = refused("unavailable", "Video unavailable");
         assert_eq!(removed.code, "youtube_video_unavailable");
         assert!(removed.reason.contains("Video unavailable"));
+        assert_eq!(
+            refused("failed", "KeyError in extractor").code,
+            "youtube_summary_failed"
+        );
+        let unreachable = youtube(YouTubeSummaryError::Farm(YouTubeFarmError::Unreachable(
+            "http://10.0.0.1 refused".to_owned(),
+        )));
+        assert_eq!(unreachable.code, "youtube_summary_failed");
+        assert!(!unreachable.reason.contains("10.0.0.1"));
         assert!(youtube(YouTubeSummaryError::InvalidVideoIdentifier).retryable);
     }
 

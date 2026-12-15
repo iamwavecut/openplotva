@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::{StreamExt as _, stream};
 use openplotva_config::AppConfig;
-use openplotva_dialog::{DialogTraceArtifacts, DialogTraceUsage};
+use openplotva_dialog::{DialogTraceArtifacts, DialogTraceUsage, YouTubeRequest};
 use openplotva_llm::aifarm::{
     AIFARM_WORKLOAD_SUMMARY, AifarmClientConfig, AifarmHttpClient, AifarmHttpTransport,
     ChatCompletionRequest, ChatMessage, GatewayRequestFields, StatusUpdate,
@@ -18,27 +19,29 @@ use openplotva_llm::aifarm::{
 };
 use openplotva_llm::gemini::{MODEL_GEMINI_FLASH_LITE, cache_contour_model};
 use openplotva_llm::retry::{FailureReason, retryable_reason_from_message};
-use quick_xml::de::from_str as xml_from_str;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    dialog_tools::{YouTubeSummarizer, YouTubeSummaryFuture, YouTubeSummaryResult},
+    dialog_tools::{
+        YouTubeSearchFuture, YouTubeSummarizer, YouTubeSummaryFuture, YouTubeSummaryResult,
+    },
     routed_attempts::{
         RoutedAttempt, RoutedAttemptRunError, RoutedAttemptWalker, RoutedRequestContext,
     },
-    runtime_gemini_cache::resolve_google_ai_key,
+    youtube_farm::{TranscriptLine, YouTubeFarmClient, YouTubeFarmError, YouTubeVideo},
 };
 
-const YOUTUBE_VIDEO_URL: &str = "https://www.youtube.com/watch?v=";
-const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player";
-const INNERTUBE_CLIENT_NAME: &str = "ANDROID";
-const INNERTUBE_CLIENT_VERSION: &str = "20.10.38";
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const YOUTUBE_SUMMARY_TEMPERATURE: f64 = 0.3;
-const YOUTUBE_TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Time for summarizing the transcript inside a dialog turn; unfinished parts are left out.
+const PARTS_TIMEOUT: Duration = Duration::from_secs(40);
+/// Time for merging the parts; without the merge they are shown one after another.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Parts of a long transcript summarized at the same time.
+const PARALLEL_PARTS: usize = 3;
 
 type BoxedError = Box<dyn Error + Send + Sync>;
 
@@ -48,21 +51,9 @@ pub enum YouTubeSummaryError {
     /// Input is not a YouTube URL or 11-character video ID.
     #[error("invalid video identifier")]
     InvalidVideoIdentifier,
-    #[error("no transcript found for languages [ru en]")]
-    NoTranscriptForLanguages,
-    /// YouTube plays the video but lists no caption tracks.
-    #[error("playerCaptionsTracklistRenderer not found")]
-    NoCaptions,
-    /// YouTube shows the video only to a signed-in viewer; `bot_check` is its check that the
-    /// request does not come from a program.
-    #[error("YouTube requires a sign-in (bot check: {bot_check})")]
-    SignInRequired { bot_check: bool },
-    /// YouTube does not play the video; `reason` is its own explanation.
-    #[error("YouTube does not play the video: {reason}")]
-    Unplayable { reason: String },
-    /// YouTube did not expose caption data.
-    #[error("{0}")]
-    Transcript(String),
+    /// YouTube or the farm service refused this video.
+    #[error(transparent)]
+    Farm(#[from] YouTubeFarmError),
     /// Google AI key is missing.
     #[error("google ai key is required")]
     MissingGoogleAiKey,
@@ -88,8 +79,6 @@ pub struct YouTubeSummaryConfig {
     pub base_url: String,
     /// Generation request timeout.
     pub request_timeout: Duration,
-    /// Transcript fetch timeout.
-    pub transcript_timeout: Duration,
 }
 
 impl Default for YouTubeSummaryConfig {
@@ -99,7 +88,6 @@ impl Default for YouTubeSummaryConfig {
             model: MODEL_GEMINI_FLASH_LITE.to_owned(),
             base_url: GEMINI_API_BASE_URL.to_owned(),
             request_timeout: Duration::from_secs(600),
-            transcript_timeout: YOUTUBE_TRANSCRIPT_TIMEOUT,
         }
     }
 }
@@ -116,37 +104,35 @@ impl YouTubeSummaryConfig {
         if self.request_timeout.is_zero() {
             self.request_timeout = Duration::from_secs(600);
         }
-        if self.transcript_timeout.is_zero() {
-            self.transcript_timeout = YOUTUBE_TRANSCRIPT_TIMEOUT;
-        }
         self
     }
 }
 
 #[derive(Clone)]
 pub struct RoutedYouTubeSummarizer {
-    transcript: GeminiYouTubeSummarizer,
+    farm: YouTubeFarmClient,
     walker: RoutedAttemptWalker,
     config: Arc<AppConfig>,
 }
 
 impl RoutedYouTubeSummarizer {
     #[must_use]
-    pub fn new(
-        transcript: GeminiYouTubeSummarizer,
-        walker: RoutedAttemptWalker,
-        config: &AppConfig,
-    ) -> Self {
+    pub fn new(farm: YouTubeFarmClient, walker: RoutedAttemptWalker, config: &AppConfig) -> Self {
         Self {
-            transcript,
+            farm,
             walker,
             config: Arc::new(config.clone()),
         }
     }
 
-    async fn run(&self, video: &str) -> Result<YouTubeSummaryResult, YouTubeSummaryError> {
-        let fetched = self.transcript.transcript_for_video(video).await?;
-        summary_result(self, fetched).await
+    async fn run(
+        &self,
+        request: &YouTubeRequest,
+    ) -> Result<YouTubeSummaryResult, YouTubeSummaryError> {
+        let video_id = parse_youtube_video_id(&request.video)
+            .ok_or(YouTubeSummaryError::InvalidVideoIdentifier)?;
+        let video = self.farm.video(&video_id, request.comments).await?;
+        Ok(summary_result(self, video).await)
     }
 }
 
@@ -184,11 +170,20 @@ impl YouTubeSummaryModel for RoutedYouTubeSummarizer {
 }
 
 impl YouTubeSummarizer for RoutedYouTubeSummarizer {
-    fn summarize<'a>(&'a self, video: &'a str) -> YouTubeSummaryFuture<'a> {
+    fn summarize<'a>(&'a self, request: &'a YouTubeRequest) -> YouTubeSummaryFuture<'a> {
         Box::pin(async move {
-            self.run(video)
+            self.run(request)
                 .await
                 .map_err(|error| Box::new(error) as BoxedError)
+        })
+    }
+
+    fn search<'a>(&'a self, query: &'a str) -> YouTubeSearchFuture<'a> {
+        Box::pin(async move {
+            self.farm
+                .search(query)
+                .await
+                .map_err(|error| Box::new(YouTubeSummaryError::from(error)) as BoxedError)
         })
     }
 }
@@ -200,22 +195,6 @@ pub struct GeminiYouTubeSummarizer {
 }
 
 impl GeminiYouTubeSummarizer {
-    /// Build from app config when a Google AI key resolves.
-    pub fn from_app_config(config: &AppConfig) -> Option<Self> {
-        let api_key = resolve_google_ai_key(&config.google_ai);
-        if api_key.trim().is_empty() {
-            return None;
-        }
-        Some(Self::new(YouTubeSummaryConfig {
-            api_key,
-            model: crate::memory_runtime::genkit_runtime_default_model(config),
-            request_timeout: Duration::from_secs(
-                config.llm.dialog.request_timeout_seconds.max(1) as u64
-            ),
-            ..YouTubeSummaryConfig::default()
-        }))
-    }
-
     /// Build with explicit config.
     #[must_use]
     pub fn new(cfg: YouTubeSummaryConfig) -> Self {
@@ -228,144 +207,15 @@ impl GeminiYouTubeSummarizer {
         Self { cfg, http }
     }
 
-    async fn transcript_for_video(
-        &self,
-        video: &str,
-    ) -> Result<FetchedTranscript, YouTubeSummaryError> {
-        if self.cfg.api_key.trim().is_empty() {
-            return Err(YouTubeSummaryError::MissingGoogleAiKey);
-        }
-        let video_id =
-            parse_youtube_video_id(video).ok_or(YouTubeSummaryError::InvalidVideoIdentifier)?;
-        let transcript = tokio::time::timeout(
-            self.cfg.transcript_timeout,
-            self.fetch_youtube_transcript(&video_id),
-        )
-        .await
-        .map_err(|_| YouTubeSummaryError::Http("context deadline exceeded".to_owned()))??;
-        Ok(FetchedTranscript::new(&transcript))
-    }
-
-    async fn fetch_youtube_transcript(
-        &self,
-        video_id: &str,
-    ) -> Result<Vec<Transcript>, YouTubeSummaryError> {
-        let (watch_html, consent_cookie) = self.fetch_video_page(video_id).await?;
-        let api_key = extract_innertube_api_key(&watch_html).ok_or_else(|| {
-            YouTubeSummaryError::Transcript("innerTube API key not found".to_owned())
-        })?;
-        let player = self
-            .fetch_innertube_player(video_id, &api_key, consent_cookie.as_deref())
-            .await?;
-        let tracks = select_caption_tracks(&player, &["ru", "en"])?;
-        let mut transcripts = Vec::with_capacity(tracks.len());
-        for track in tracks {
-            let caption_url = validated_caption_url(&track.base_url)?;
-            let xml = self
-                .get_text(&caption_url, consent_cookie.as_deref())
-                .await?;
-            let lines = parse_transcript_xml(&xml)?;
-            transcripts.push(Transcript {
-                language: track.display_language(),
-                language_code: track.language_code,
-                lines,
-            });
-        }
-        Ok(transcripts)
-    }
-
-    async fn fetch_video_page(
-        &self,
-        video_id: &str,
-    ) -> Result<(String, Option<String>), YouTubeSummaryError> {
-        let url = format!("{YOUTUBE_VIDEO_URL}{video_id}");
-        let body = self.get_text(&url, None).await?;
-        if !consent_required(&body) {
-            return Ok((body, None));
-        }
-        let cookie = consent_cookie_from_html(&body).ok_or_else(|| {
-            YouTubeSummaryError::Transcript("failed to find consent value in HTML".to_owned())
-        })?;
-        let body = self.get_text(&url, Some(&cookie)).await?;
-        Ok((body, Some(cookie)))
-    }
-
-    async fn fetch_innertube_player(
-        &self,
-        video_id: &str,
-        api_key: &str,
-        cookie: Option<&str>,
-    ) -> Result<InnertubePlayerResponse, YouTubeSummaryError> {
-        let url = format!("{INNERTUBE_PLAYER_URL}?key={api_key}");
-        let payload = json!({
-            "context": {
-                "client": {
-                    "clientName": INNERTUBE_CLIENT_NAME,
-                    "clientVersion": INNERTUBE_CLIENT_VERSION,
-                }
-            },
-            "videoId": video_id,
-        });
-        let mut request = self.http.post(url).json(&payload);
-        if let Some(cookie) = cookie {
-            request = request.header(reqwest::header::COOKIE, cookie);
-        }
-        let response = request.send().await.map_err(http_error_text)?;
-        let status = response.status();
-        let body = response.text().await.map_err(http_error_text)?;
-        if !status.is_success() {
-            return Err(YouTubeSummaryError::Http(format!(
-                "received non-OK status code: {}",
-                status.as_u16()
-            )));
-        }
-        serde_json::from_str(&body).map_err(|error| {
-            YouTubeSummaryError::Decode(format!("failed to decode response JSON: {error}"))
-        })
-    }
-
-    async fn get_text(
-        &self,
-        url: &str,
-        cookie: Option<&str>,
-    ) -> Result<String, YouTubeSummaryError> {
-        let mut last_error = None;
-        for attempt in 1..=3 {
-            let mut request = self
-                .http
-                .get(url)
-                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US");
-            if let Some(cookie) = cookie {
-                request = request.header(reqwest::header::COOKIE, cookie);
-            }
-            match request.send().await {
-                Ok(response) if response.status().is_success() => {
-                    return response.text().await.map_err(http_error_text);
-                }
-                Ok(response) => {
-                    last_error = Some(format!(
-                        "Retry {attempt}: received non-OK status code: {}",
-                        response.status().as_u16()
-                    ));
-                }
-                Err(error) => {
-                    last_error = Some(format!("Retry {attempt}: failed to fetch: {error}"));
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        Err(YouTubeSummaryError::Http(format!(
-            "failed to fetch after retries: {}",
-            last_error.unwrap_or_else(|| "unknown error".to_owned())
-        )))
-    }
-
     async fn generate(
         &self,
         stage: YouTubeStage,
         payload: &str,
         provider: &str,
     ) -> Result<String, YouTubeSummaryError> {
+        if self.cfg.api_key.trim().is_empty() {
+            return Err(YouTubeSummaryError::MissingGoogleAiKey);
+        }
         let system = openplotva_prompts::read(stage.prompt_name())?;
         let request = youtube_summary_gemini_request(&system, payload, stage);
         let model = cache_contour_model(&self.cfg.model);
@@ -416,7 +266,6 @@ async fn generate_youtube_summary_with_attempt(
             request_timeout: Duration::from_secs(
                 config.llm.dialog.request_timeout_seconds.max(1) as u64
             ),
-            ..YouTubeSummaryConfig::default()
         });
         return summarizer
             .generate(stage, payload, &attempt.provider_name)
@@ -828,227 +677,6 @@ fn is_valid_video_id(value: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-fn extract_innertube_api_key(html: &str) -> Option<String> {
-    let marker = "\"INNERTUBE_API_KEY\"";
-    let start = html.find(marker)? + marker.len();
-    let after_marker = &html[start..];
-    let colon = after_marker.find(':')?;
-    let after_colon = after_marker[colon + 1..].trim_start();
-    let after_quote = after_colon.strip_prefix('"')?;
-    let end = after_quote.find('"')?;
-    Some(after_quote[..end].to_owned())
-}
-
-fn consent_required(body: &str) -> bool {
-    body.contains("https://consent.youtube.com/s")
-}
-
-fn consent_cookie_from_html(body: &str) -> Option<String> {
-    let marker = "name=\"v\" value=\"";
-    let start = body.find(marker)? + marker.len();
-    let rest = &body[start..];
-    let end = rest.find('"')?;
-    Some(format!("CONSENT=YES+{}", &rest[..end]))
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InnertubePlayerResponse {
-    #[serde(default)]
-    captions: InnertubeCaptions,
-    #[serde(default)]
-    playability_status: PlayabilityStatus,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct PlayabilityStatus {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InnertubeCaptions {
-    #[serde(default)]
-    player_captions_tracklist_renderer: CaptionTrackList,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CaptionTrackList {
-    #[serde(default)]
-    caption_tracks: Vec<CaptionTrack>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CaptionTrack {
-    #[serde(default)]
-    language_code: String,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    name: CaptionTrackName,
-}
-
-impl CaptionTrack {
-    fn display_language(&self) -> String {
-        if !self.name.simple_text.trim().is_empty() {
-            return self.name.simple_text.trim().to_owned();
-        }
-        self.language_code.trim().to_owned()
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CaptionTrackName {
-    #[serde(default)]
-    simple_text: String,
-}
-
-fn select_caption_tracks(
-    player: &InnertubePlayerResponse,
-    languages: &[&str],
-) -> Result<Vec<CaptionTrack>, YouTubeSummaryError> {
-    let all = &player
-        .captions
-        .player_captions_tracklist_renderer
-        .caption_tracks;
-    if all.is_empty() {
-        return Err(missing_captions_error(&player.playability_status));
-    }
-    let mut selected = Vec::new();
-    for language in languages {
-        selected.extend(
-            all.iter()
-                .filter(|track| track.language_code == *language)
-                .cloned(),
-        );
-    }
-    if selected.is_empty() {
-        return Err(YouTubeSummaryError::NoTranscriptForLanguages);
-    }
-    Ok(selected)
-}
-
-fn missing_captions_error(playability: &PlayabilityStatus) -> YouTubeSummaryError {
-    match playability.status.as_str() {
-        "" | "OK" => YouTubeSummaryError::NoCaptions,
-        "LOGIN_REQUIRED" => YouTubeSummaryError::SignInRequired {
-            bot_check: playability.reason.to_ascii_lowercase().contains("bot"),
-        },
-        _ => YouTubeSummaryError::Unplayable {
-            reason: playability.reason.trim().to_owned(),
-        },
-    }
-}
-
-fn validated_caption_url(base_url: &str) -> Result<String, YouTubeSummaryError> {
-    let normalized = base_url.replace("&fmt=srv3", "");
-    let url = Url::parse(&normalized)
-        .map_err(|_| YouTubeSummaryError::Transcript("invalid caption URL".to_owned()))?;
-    let approved_host = matches!(
-        url.host_str(),
-        Some("www.youtube.com" | "youtube.com" | "m.youtube.com")
-    );
-    if url.scheme() != "https"
-        || !approved_host
-        || url.port_or_known_default() != Some(443)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(YouTubeSummaryError::Transcript(
-            "caption URL is outside approved YouTube origins".to_owned(),
-        ));
-    }
-    Ok(url.to_string())
-}
-
-#[derive(Debug, Deserialize)]
-struct XmlTranscript {
-    #[serde(rename = "text", default)]
-    texts: Vec<XmlTranscriptText>,
-}
-
-#[derive(Debug, Deserialize)]
-struct XmlTranscriptText {
-    #[serde(rename = "@start", default)]
-    start: String,
-    #[serde(rename = "@dur", default)]
-    duration: String,
-    #[serde(rename = "$text", default)]
-    text: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Transcript {
-    language: String,
-    language_code: String,
-    lines: Vec<TranscriptLine>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct TranscriptLine {
-    text: String,
-    start: f64,
-    duration: f64,
-}
-
-fn parse_transcript_xml(xml: &str) -> Result<Vec<TranscriptLine>, YouTubeSummaryError> {
-    let parsed: XmlTranscript = xml_from_str(xml).map_err(|error| {
-        YouTubeSummaryError::Decode(format!("failed to parse transcript: {error}"))
-    })?;
-    Ok(parsed
-        .texts
-        .into_iter()
-        .map(|line| TranscriptLine {
-            text: strip_html_tags(&line.text),
-            start: line.start.parse::<f64>().unwrap_or(0.0),
-            duration: line.duration.parse::<f64>().unwrap_or(0.0),
-        })
-        .collect())
-}
-
-fn strip_html_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn format_text_transcripts(transcripts: &[Transcript]) -> String {
-    let mut out = String::new();
-    for (index, transcript) in transcripts.iter().enumerate() {
-        let language = if transcript.language.trim().is_empty() {
-            transcript.language_code.trim()
-        } else {
-            transcript.language.trim()
-        };
-        if !language.is_empty() {
-            out.push_str("Language: ");
-            out.push_str(language);
-            out.push('\n');
-        }
-        for line in &transcript.lines {
-            out.push_str(&format!("{:.6}: {}\n", line.start, line.text));
-        }
-        if transcripts.len() > 1 && index + 1 < transcripts.len() {
-            out.push('\n');
-        }
-    }
-    out
-}
-
 fn trim_youtube_transcript_like_go(transcript: &str) -> String {
     let trimmed = transcript.trim();
     if trimmed.len() <= 12_000 {
@@ -1390,39 +1018,14 @@ struct TranscriptSegment {
     text: String,
 }
 
-/// A fetched transcript: the text handed to the dialog (trimmed as before) and
-/// the numbered segments the summary is built from.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct FetchedTranscript {
-    text: String,
-    segments: Vec<TranscriptSegment>,
-}
-
-impl FetchedTranscript {
-    fn new(transcripts: &[Transcript]) -> Self {
-        Self {
-            text: trim_youtube_transcript_like_go(&format_text_transcripts(transcripts))
-                .trim()
-                .to_owned(),
-            segments: transcript_segments(transcripts),
-        }
-    }
-}
-
-/// Merge the preferred track's caption fragments into sentences: a segment ends
-/// at sentence punctuation or at `SEGMENT_MAX_CHARS`, keeps the start of its
-/// first fragment, and gets the id `s1`, `s2`, …
-fn transcript_segments(transcripts: &[Transcript]) -> Vec<TranscriptSegment> {
-    let Some(track) = transcripts
-        .iter()
-        .find(|track| track.lines.iter().any(|line| !line.text.trim().is_empty()))
-    else {
-        return Vec::new();
-    };
+/// Merge caption fragments into sentences: a segment ends at sentence
+/// punctuation or at `SEGMENT_MAX_CHARS`, keeps the start of its first
+/// fragment, and gets the id `s1`, `s2`, …
+fn transcript_segments(lines: &[TranscriptLine]) -> Vec<TranscriptSegment> {
     let mut segments = Vec::new();
     let mut text = String::new();
     let mut start = 0.0;
-    for line in &track.lines {
+    for line in lines {
         let piece = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if piece.is_empty() {
             continue;
@@ -1451,7 +1054,7 @@ fn transcript_segments(transcripts: &[Transcript]) -> Vec<TranscriptSegment> {
     segments
 }
 
-fn timecode(seconds: f64) -> String {
+pub(crate) fn timecode(seconds: f64) -> String {
     let total = if seconds.is_finite() && seconds > 0.0 {
         seconds as u64
     } else {
@@ -1592,7 +1195,11 @@ fn merge_payload(parts: &[SummaryJson], segments: &[TranscriptSegment]) -> Strin
 /// Telegram HTML for a summary. Timecodes come from the segment ids, a section
 /// naming an unknown id is dropped, every text is escaped, and only `<b>` and
 /// `<i>` tags are written.
-fn render_summary_html(summary: &SummaryJson, segments: &[TranscriptSegment]) -> String {
+fn render_summary_html(
+    summary: &SummaryJson,
+    segments: &[TranscriptSegment],
+    max_sections: usize,
+) -> String {
     let starts: HashMap<&str, f64> = segments
         .iter()
         .map(|segment| (segment.id.as_str(), segment.start))
@@ -1612,7 +1219,7 @@ fn render_summary_html(summary: &SummaryJson, segments: &[TranscriptSegment]) ->
         })
         .collect();
     sections.sort_by(|left, right| left.0.total_cmp(&right.0));
-    sections.truncate(MAX_SUMMARY_SECTIONS);
+    sections.truncate(max_sections);
     let mut blocks = Vec::new();
     let overview = summary.overview.trim();
     if !overview.is_empty() {
@@ -1639,49 +1246,139 @@ fn render_summary_html(summary: &SummaryJson, segments: &[TranscriptSegment]) ->
     blocks.join("\n\n")
 }
 
+#[derive(Debug, Default)]
+struct TranscriptSummary {
+    html: String,
+    /// Where the summarized text ends when the rest did not fit in the time.
+    covered_until: Option<f64>,
+}
+
 /// Summarize the segments: one call for a short transcript; for a long one a
 /// call per part and a merge call that keeps at most `MAX_SUMMARY_SECTIONS`.
 async fn summarize_segments(
     model: &dyn YouTubeSummaryModel,
     segments: &[TranscriptSegment],
-) -> Result<String, YouTubeSummaryError> {
+) -> TranscriptSummary {
     let parts = transcript_parts(segments);
-    if parts.len() == 1 {
-        let text = model
-            .complete(YouTubeStage::Summary, &summary_payload(segments, None))
-            .await?;
-        return Ok(render_summary_html(&decode_summary_json(&text)?, segments));
+    let payloads: Vec<String> = match parts.as_slice() {
+        [part] => vec![summary_payload(part, None)],
+        parts => parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| summary_payload(part, Some((index + 1, parts.len()))))
+            .collect(),
+    };
+    let calls: Vec<_> = payloads
+        .iter()
+        .map(|payload| model.complete(YouTubeStage::Summary, payload))
+        .collect();
+    let mut answers = stream::iter(calls).buffered(PARALLEL_PARTS);
+    let deadline = tokio::time::Instant::now() + PARTS_TIMEOUT;
+    let mut summaries: Vec<SummaryJson> = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, answers.next()).await {
+            Ok(Some(answer)) => match answer.and_then(|text| decode_summary_json(&text)) {
+                Ok(summary) => summaries.push(summary),
+                Err(error) => {
+                    tracing::warn!(%error, "youtube transcript part was not summarized");
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {
+                tracing::warn!(
+                    done = summaries.len(),
+                    total = parts.len(),
+                    "youtube summary ran out of time"
+                );
+                break;
+            }
+        }
     }
-    let total = parts.len();
-    let mut summaries = Vec::with_capacity(total);
-    for (index, part) in parts.iter().enumerate() {
-        let text = model
-            .complete(
-                YouTubeStage::Summary,
-                &summary_payload(part, Some((index + 1, total))),
-            )
-            .await?;
-        summaries.push(decode_summary_json(&text)?);
+    let html = match summaries.as_slice() {
+        [] => return TranscriptSummary::default(),
+        [summary] => render_summary_html(summary, segments, MAX_SUMMARY_SECTIONS),
+        summaries => match merge_summaries(model, summaries, segments).await {
+            Some(merged) => render_summary_html(&merged, segments, MAX_SUMMARY_SECTIONS),
+            None => render_summary_html(&joined(summaries), segments, usize::MAX),
+        },
+    };
+    TranscriptSummary {
+        html,
+        covered_until: parts
+            .get(summaries.len())
+            .and_then(|part| part.first())
+            .map(|segment| segment.start),
     }
-    let text = model
-        .complete(YouTubeStage::Merge, &merge_payload(&summaries, segments))
-        .await?;
-    Ok(render_summary_html(&decode_summary_json(&text)?, segments))
 }
 
+async fn merge_summaries(
+    model: &dyn YouTubeSummaryModel,
+    summaries: &[SummaryJson],
+    segments: &[TranscriptSegment],
+) -> Option<SummaryJson> {
+    let payload = merge_payload(summaries, segments);
+    let answer =
+        tokio::time::timeout(MERGE_TIMEOUT, model.complete(YouTubeStage::Merge, &payload)).await;
+    match answer.map(|answer| answer.and_then(|text| decode_summary_json(&text))) {
+        Ok(Ok(merged)) => Some(merged),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "youtube summary parts were not merged");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("merging youtube summary parts timed out");
+            None
+        }
+    }
+}
+
+fn joined(summaries: &[SummaryJson]) -> SummaryJson {
+    SummaryJson {
+        overview: summaries
+            .iter()
+            .map(|summary| summary.overview.trim())
+            .collect::<Vec<_>>()
+            .join(" "),
+        sections: summaries
+            .iter()
+            .flat_map(|summary| summary.sections.iter().cloned())
+            .collect(),
+        conclusion: String::new(),
+    }
+}
+
+/// The video with a summary of its transcript. A failed summary does not lose
+/// the video: its details and transcript are enough for an answer.
 async fn summary_result(
     model: &dyn YouTubeSummaryModel,
-    fetched: FetchedTranscript,
-) -> Result<YouTubeSummaryResult, YouTubeSummaryError> {
-    let summary = if fetched.segments.is_empty() {
-        String::new()
-    } else {
-        summarize_segments(model, &fetched.segments).await?
-    };
-    Ok(YouTubeSummaryResult {
-        summary,
-        transcript: fetched.text,
-    })
+    video: YouTubeVideo,
+) -> YouTubeSummaryResult {
+    let segments = video
+        .transcript
+        .as_ref()
+        .map(|transcript| transcript_segments(&transcript.lines))
+        .unwrap_or_default();
+    if segments.is_empty() {
+        return YouTubeSummaryResult {
+            video,
+            ..YouTubeSummaryResult::default()
+        };
+    }
+    let summary = summarize_segments(model, &segments).await;
+    let full = segments
+        .iter()
+        .map(|segment| format!("[{}] {}", timecode(segment.start), segment.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let transcript = trim_youtube_transcript_like_go(&full);
+    YouTubeSummaryResult {
+        transcript_cut: transcript.len() < full.len(),
+        video,
+        summary: summary.html,
+        summary_covers_seconds: summary.covered_until,
+        transcript,
+    }
 }
 
 #[cfg(test)]
@@ -1712,74 +1409,6 @@ mod tests {
             parse_youtube_video_id("https://example.test/dQw4w9WgXcQ"),
             None
         );
-    }
-
-    #[test]
-    fn a_player_without_captions_tells_why() {
-        let why = |player: serde_json::Value| {
-            let player: InnertubePlayerResponse =
-                serde_json::from_value(player).expect("player response");
-            select_caption_tracks(&player, &["ru", "en"]).expect_err("no captions")
-        };
-        assert!(matches!(
-            why(json!({"playabilityStatus": {
-                "status": "LOGIN_REQUIRED",
-                "reason": "Sign in to confirm you’re not a bot",
-            }})),
-            YouTubeSummaryError::SignInRequired { bot_check: true }
-        ));
-        assert!(matches!(
-            why(json!({"playabilityStatus": {
-                "status": "LOGIN_REQUIRED",
-                "reason": "Sign in to confirm your age",
-            }})),
-            YouTubeSummaryError::SignInRequired { bot_check: false }
-        ));
-        assert!(matches!(
-            why(json!({"playabilityStatus": {"status": "ERROR", "reason": "Video unavailable"}})),
-            YouTubeSummaryError::Unplayable { reason } if reason == "Video unavailable"
-        ));
-        assert!(matches!(
-            why(json!({"playabilityStatus": {"status": "OK"}})),
-            YouTubeSummaryError::NoCaptions
-        ));
-    }
-
-    #[test]
-    fn transcript_xml_formats_like_go_text_formatter() {
-        let lines = parse_transcript_xml(
-            r#"<transcript><text start="0" dur="1.5">Hello &amp; hi</text><text start="2.25" dur="3">world</text></transcript>"#,
-        )
-        .expect("xml");
-        let transcript = Transcript {
-            language: "Russian".to_owned(),
-            language_code: "ru".to_owned(),
-            lines,
-        };
-
-        let out = format_text_transcripts(&[transcript]);
-
-        assert_eq!(
-            out,
-            "Language: Russian\n0.000000: Hello & hi\n2.250000: world\n"
-        );
-    }
-
-    #[test]
-    fn caption_urls_are_restricted_to_youtube_https_origins() {
-        assert_eq!(
-            validated_caption_url("https://www.youtube.com/api/timedtext?v=abc&fmt=srv3")
-                .expect("approved caption URL"),
-            "https://www.youtube.com/api/timedtext?v=abc"
-        );
-        for url in [
-            "http://www.youtube.com/api/timedtext?v=abc",
-            "https://127.0.0.1/private",
-            "https://www.youtube.com.evil.test/caption",
-            "https://user@www.youtube.com/api/timedtext",
-        ] {
-            assert!(validated_caption_url(url).is_err(), "{url}");
-        }
     }
 
     #[test]
@@ -1877,22 +1506,21 @@ mod tests {
         TranscriptLine {
             text: text.to_owned(),
             start,
-            duration: 2.0,
         }
     }
 
+    fn sample_lines() -> Vec<TranscriptLine> {
+        vec![
+            caption(5.0, "всем привет, сегодня"),
+            caption(7.5, "разбираем сборку ПК."),
+            caption(754.2, "теперь про блок питания"),
+            caption(757.0, "и его мощность!"),
+            caption(3725.0, "итоги"),
+        ]
+    }
+
     fn sample_segments() -> Vec<TranscriptSegment> {
-        transcript_segments(&[Transcript {
-            language: "Russian".to_owned(),
-            language_code: "ru".to_owned(),
-            lines: vec![
-                caption(5.0, "всем привет, сегодня"),
-                caption(7.5, "разбираем сборку ПК."),
-                caption(754.2, "теперь про блок питания"),
-                caption(757.0, "и его мощность!"),
-                caption(3725.0, "итоги"),
-            ],
-        }])
+        transcript_segments(&sample_lines())
     }
 
     #[test]
@@ -1920,7 +1548,7 @@ mod tests {
 ```"#,
         )
         .expect("decode");
-        let html = render_summary_html(&summary, &sample_segments());
+        let html = render_summary_html(&summary, &sample_segments(), MAX_SUMMARY_SECTIONS);
         assert_eq!(
             html,
             "Сборка ПК.\n\n[00:00:05] <b>Вступление</b>\n\n[00:12:34] <b>Блок питания</b>\n• Выбор мощности\n\n<i>Готово.</i>"
@@ -1944,7 +1572,7 @@ mod tests {
             ],
             ..SummaryJson::default()
         };
-        let html = render_summary_html(&summary, &sample_segments());
+        let html = render_summary_html(&summary, &sample_segments(), MAX_SUMMARY_SECTIONS);
         assert_eq!(html, "[01:02:05] <b>Итоги</b>");
     }
 
@@ -1959,7 +1587,7 @@ mod tests {
             }],
             conclusion: "a & b".to_owned(),
         };
-        let html = render_summary_html(&summary, &sample_segments());
+        let html = render_summary_html(&summary, &sample_segments(), MAX_SUMMARY_SECTIONS);
         assert!(
             html.contains("Сравнение &lt;script&gt; &amp; «кавычки»"),
             "{html}"
@@ -2020,19 +1648,17 @@ mod tests {
                 )
             })
             .collect();
-        let segments = transcript_segments(&[Transcript {
-            language: String::new(),
-            language_code: "ru".to_owned(),
-            lines,
-        }]);
+        let segments = transcript_segments(&lines);
         assert!(transcript_parts(&segments).len() > 1);
         let model = ScriptedModel {
             calls: std::sync::Mutex::new(Vec::new()),
         };
 
-        let html = summarize_segments(&model, &segments)
-            .await
-            .expect("summary");
+        let TranscriptSummary {
+            html,
+            covered_until,
+        } = summarize_segments(&model, &segments).await;
+        assert_eq!(covered_until, None);
 
         let calls = model.calls.lock().expect("calls");
         let parts = calls
@@ -2055,6 +1681,94 @@ mod tests {
         assert!(html.contains("<b>Раздел</b>"), "{html}");
     }
 
+    /// Answers the first `parts` parts and never finishes the rest, the merge included.
+    struct SlowModel {
+        parts: usize,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl YouTubeSummaryModel for SlowModel {
+        fn complete<'a>(&'a self, stage: YouTubeStage, payload: &'a str) -> YouTubeModelFuture<'a> {
+            Box::pin(async move {
+                let index = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if stage == YouTubeStage::Merge || index >= self.parts {
+                    std::future::pending::<()>().await;
+                }
+                let first_id = payload
+                    .split('[')
+                    .nth(1)
+                    .and_then(|rest| rest.split(' ').next())
+                    .expect("segment id");
+                Ok(json!({
+                    "overview": format!("часть {}.", index + 1),
+                    "sections": [{"segment_id": first_id, "title": "Раздел", "points": []}],
+                })
+                .to_string())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finished_parts_survive_when_time_runs_out() {
+        let lines: Vec<TranscriptLine> = (0..3000)
+            .map(|index| {
+                caption(
+                    f64::from(index) * 3.6,
+                    "длинная фраза о сборке компьютера и выборе деталей для него.",
+                )
+            })
+            .collect();
+        let segments = transcript_segments(&lines);
+        let parts = transcript_parts(&segments);
+        let model = SlowModel {
+            parts: 2,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let summary = summarize_segments(&model, &segments).await;
+
+        assert!(
+            summary.html.starts_with("часть 1. часть 2."),
+            "{}",
+            summary.html
+        );
+        assert_eq!(summary.html.matches("<b>Раздел</b>").count(), 2);
+        assert_eq!(summary.covered_until, Some(parts[2][0].start));
+    }
+
+    struct BrokenModel;
+
+    impl YouTubeSummaryModel for BrokenModel {
+        fn complete<'a>(&'a self, _: YouTubeStage, _: &'a str) -> YouTubeModelFuture<'a> {
+            Box::pin(async { Ok("not json".to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_keeps_the_details_and_the_transcript() {
+        let video = YouTubeVideo {
+            title: "Сборка ПК".to_owned(),
+            transcript: Some(crate::youtube_farm::YouTubeTranscript {
+                lines: sample_lines(),
+                ..Default::default()
+            }),
+            ..YouTubeVideo::default()
+        };
+
+        let result = summary_result(&BrokenModel, video).await;
+
+        assert_eq!(result.video.title, "Сборка ПК");
+        assert!(result.summary.is_empty());
+        assert!(
+            result
+                .transcript
+                .starts_with("[00:00:05] всем привет, сегодня разбираем сборку ПК.\n[00:12:34]"),
+            "{}",
+            result.transcript
+        );
+        assert!(!result.transcript_cut);
+    }
+
     #[test]
     fn gemini_url_uses_pinned_flash_lite_model() {
         assert_eq!(
@@ -2064,20 +1778,6 @@ mod tests {
                 openplotva_llm::gemini::MODEL_GEMINI_FLASH_LITE_PINNED
             )
         );
-    }
-
-    #[test]
-    fn gemini_youtube_config_uses_genkit_default_model() {
-        let config = AppConfig::from_raw(openplotva_config::RawConfig {
-            googleai_key: Some("google-key".to_owned()),
-            genkit_default_model: Some(" googleai/gemini-2.5-flash ".to_owned()),
-            ..openplotva_config::RawConfig::default()
-        })
-        .expect("config");
-
-        let summarizer = GeminiYouTubeSummarizer::from_app_config(&config).expect("summarizer");
-
-        assert_eq!(summarizer.cfg.model, "googleai/gemini-2.5-flash");
     }
 
     #[test]

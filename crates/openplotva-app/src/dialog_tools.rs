@@ -16,7 +16,7 @@ use openplotva_dialog::{
     SONG_GENERATION_NOT_SCHEDULED_MESSAGE, SongRequest, TOOL_RESULT_STATUS_EXECUTED,
     TOOL_RESULT_STATUS_FAILED, TOOL_RESULT_STATUS_NOOP, TOOL_RESULT_STATUS_OK,
     TOOL_RESULT_STATUS_QUEUED, ToolError, ToolResult, ToolSideEffect, ToolboxError, ToolboxFuture,
-    VIDEO_GENERATION_NOT_SCHEDULED_MESSAGE, VideoRequest, VisionRequest,
+    VIDEO_GENERATION_NOT_SCHEDULED_MESSAGE, VideoRequest, VisionRequest, YouTubeRequest,
     is_internal_not_scheduled_instruction, sanitize_tool_text, user_facing_not_scheduled_message,
     verbatim_draw_caption, verbatim_video_caption,
 };
@@ -29,7 +29,7 @@ use openplotva_taskman::{
     fallback_queue_time_estimate, format_duration_ru, format_go_duration, new_image_edit_job_at,
     new_image_gen_job_at, new_music_gen_job_at, new_video_gen_job_at,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::{
@@ -45,6 +45,8 @@ use crate::{
     task_queue::TaskQueueDurabilityBarrier,
     tool_errors,
     translate::{TextTranslator, TranslationResult, translate_text_tool},
+    youtube::timecode,
+    youtube_farm::{YouTubeSearchHit, YouTubeVideo},
 };
 use openplotva_server::{ACTION_SEND_AUDIO, ACTION_SEND_IMAGE, ACTION_SEND_VIDEO};
 
@@ -67,6 +69,9 @@ pub type CrawlUrlFuture<'a> =
 /// Boxed future returned by YouTube summary providers.
 pub type YouTubeSummaryFuture<'a> =
     Pin<Box<dyn Future<Output = Result<YouTubeSummaryResult, ToolboxError>> + Send + 'a>>;
+/// Boxed future returned by YouTube search providers.
+pub type YouTubeSearchFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<YouTubeSearchHit>, ToolboxError>> + Send + 'a>>;
 
 /// Boxed future returned by image scheduling providers.
 pub type DrawImageFuture<'a> =
@@ -144,8 +149,11 @@ pub trait UrlCrawler: Send + Sync {
 }
 
 pub trait YouTubeSummarizer: Send + Sync {
-    /// Summarize a YouTube URL or video ID.
-    fn summarize<'a>(&'a self, video: &'a str) -> YouTubeSummaryFuture<'a>;
+    /// Read a video and summarize its transcript.
+    fn summarize<'a>(&'a self, request: &'a YouTubeRequest) -> YouTubeSummaryFuture<'a>;
+
+    /// Find videos.
+    fn search<'a>(&'a self, query: &'a str) -> YouTubeSearchFuture<'a>;
 }
 
 pub trait ImageScheduler: Send + Sync {
@@ -694,12 +702,18 @@ pub struct CancelDrawingResult {
     pub cancelled_ids: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct YouTubeSummaryResult {
-    /// Summary HTML/text.
+    /// Details of the video.
+    pub video: YouTubeVideo,
+    /// Summary HTML/text; empty when there is no transcript or the summary failed.
     pub summary: String,
-    /// Transcript text.
+    /// Where `summary` ends when it does not cover the whole transcript.
+    pub summary_covers_seconds: Option<f64>,
+    /// Transcript text with timecodes.
     pub transcript: String,
+    /// Whether `transcript` holds only the beginning of the text.
+    pub transcript_cut: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -836,9 +850,9 @@ struct GenerationRefusal {
 /// when Telegram answers that it may not send media here.
 const MEDIA_SWITCHED_OFF_IN_CHAT: &str = "В этом чате выключена отправка картинок, видео и музыки: так решил администратор в настройках бота, либо Telegram не разрешил боту отправлять сюда медиа. Задача не поставлена в очередь.";
 const MEDIA_SWITCHED_OFF_NEXT_STEP: &str = "Не повторяй вызов: запрет действует на весь чат. Скажи, что администратор чата может дать боту право на отправку медиа и включить её в /settings. Можно предложить прислать эту просьбу боту в личном чате.";
-const RATE_LIMIT_NEXT_STEP: &str = "Назови пользователю лимит и время, через которое можно повторить. Если у него нет VIP, можно коротко добавить, что VIP (/vip) даёт вдвое больший лимит, приоритет в очереди, картинки лучшего качества, песни и видео со звуком. Не вызывай генерацию снова в этом ответе.";
-const ACTIVE_JOBS_NEXT_STEP: &str = "Скажи пользователю, что прежние задачи ещё выполняются, и предложи подождать, пока закончится одна из них. Не вызывай генерацию снова в этом ответе.";
-const ENQUEUE_LIMIT_NEXT_STEP: &str = "Назови причину и предложи повторить запрос через минуту. Не вызывай генерацию снова в этом ответе.";
+const RATE_LIMIT_NEXT_STEP: &str = "Назови пользователю лимит и время, через которое нужно попросить ещё раз: этот запрос не сохранён и сам не выполнится. Если у него нет VIP, можно коротко добавить, что VIP (/vip) даёт вдвое больший лимит, приоритет в очереди, картинки лучшего качества, песни и видео со звуком. Не вызывай генерацию снова в этом ответе.";
+const ACTIVE_JOBS_NEXT_STEP: &str = "Скажи пользователю, что прежние задачи ещё выполняются, а эта не принята и сама не появится: о ней нужно попросить ещё раз, когда закончится хотя бы одна из прежних. Не говори, что она ждёт в очереди. Не вызывай генерацию снова в этом ответе.";
+const ENQUEUE_LIMIT_NEXT_STEP: &str = "Назови причину и предложи попросить ещё раз через минуту: этот запрос не сохранён и сам не выполнится. Не вызывай генерацию снова в этом ответе.";
 
 const MAX_ACTIVE_SONG_JOBS: usize = 2;
 
@@ -3246,7 +3260,7 @@ where
         })
     }
 
-    fn youtube_summary<'a>(&'a self, video: String) -> ToolboxFuture<'a> {
+    fn youtube_summary<'a>(&'a self, req: YouTubeRequest) -> ToolboxFuture<'a> {
         Box::pin(async move {
             let Some(summarizer) = self.youtube_summarizer.as_deref() else {
                 return Ok(tool_errors::unavailable(
@@ -3254,10 +3268,30 @@ where
                     "Reading YouTube videos",
                 ));
             };
-            let video = sanitize_tool_text(&video);
-            match summarizer.summarize(&video).await {
-                Ok(summary) => Ok(dialog_youtube_summary_tool_result(&video, &summary)),
-                Err(error) => Ok(tool_errors::youtube_summary(&video, &error)),
+            let request = YouTubeRequest {
+                video: sanitize_tool_text(&req.video),
+                comments: req.comments,
+            };
+            match summarizer.summarize(&request).await {
+                Ok(summary) => Ok(dialog_youtube_summary_tool_result(&request.video, &summary)),
+                Err(error) => Ok(tool_errors::youtube_summary(&request.video, &error)),
+            }
+        })
+    }
+
+    fn youtube_search<'a>(&'a self, query: String) -> ToolboxFuture<'a> {
+        Box::pin(async move {
+            let Some(summarizer) = self.youtube_summarizer.as_deref() else {
+                return Ok(tool_errors::unavailable(
+                    "youtube_search_unavailable",
+                    "YouTube search",
+                ));
+            };
+            let query = sanitize_tool_text(&query);
+            match summarizer.search(&query).await {
+                Ok(hits) if hits.is_empty() => Ok(tool_errors::youtube_search_empty(&query)),
+                Ok(hits) => Ok(dialog_youtube_search_tool_result(&query, &hits)),
+                Err(error) => Ok(tool_errors::youtube_search(&error)),
             }
         })
     }
@@ -3785,17 +3819,178 @@ fn dialog_crawl_url_tool_result(url: &str, content: &str) -> ToolResult {
 }
 
 fn dialog_youtube_summary_tool_result(video: &str, result: &YouTubeSummaryResult) -> ToolResult {
+    let mut data = serde_json::Map::from_iter([
+        ("video".to_owned(), json!(video)),
+        ("info".to_owned(), youtube_info(&result.video)),
+        ("summary".to_owned(), json!(result.summary)),
+        ("transcript".to_owned(), json!(result.transcript)),
+    ]);
+    if let Some(comments) = &result.video.comments {
+        data.insert("comments".to_owned(), json!(comments));
+    }
+    let notes = youtube_notes(result);
+    if !notes.is_empty() {
+        data.insert("notes".to_owned(), json!(notes));
+    }
     ToolResult {
         status: TOOL_RESULT_STATUS_OK.to_owned(),
-        message: "youtube summary ready".to_owned(),
+        message: if result.transcript.is_empty() {
+            "Only the details of the video are known, not what is said in it. Answer from info and comments, name the cause from notes, and do not guess the content.".to_owned()
+        } else {
+            "youtube summary ready".to_owned()
+        },
         no_reply: false,
         side_effect: None,
-        data: Some(json!({
-            "video": video,
-            "summary": result.summary,
-            "transcript": result.transcript,
-        })),
+        data: Some(Value::Object(data)),
         error: None,
+    }
+}
+
+const YOUTUBE_DESCRIPTION_CHARS: usize = 1500;
+const YOUTUBE_MAX_CHAPTERS: usize = 40;
+
+/// Details of a video for the model; unknown values are left out.
+fn youtube_info(video: &YouTubeVideo) -> Value {
+    let mut info = json!({
+        "title": video.title,
+        "channel": video.channel,
+        "url": video.url,
+    });
+    let mut add = |key: &str, value: Value| {
+        if !value.is_null() {
+            info[key] = value;
+        }
+    };
+    add("published", json!(video.published));
+    add("duration", json!(video.duration_seconds.map(timecode)));
+    add("views", json!(video.view_count));
+    add("likes", json!(video.like_count));
+    add("comment_count", json!(video.comment_count));
+    add("language", json!(video.language));
+    add(
+        "live_status",
+        json!(
+            video
+                .live_status
+                .as_deref()
+                .filter(|status| *status != "not_live")
+        ),
+    );
+    add(
+        "age_limit",
+        json!((video.age_limit > 0).then_some(video.age_limit)),
+    );
+    let description: String = video
+        .description
+        .chars()
+        .take(YOUTUBE_DESCRIPTION_CHARS)
+        .collect();
+    add(
+        "description",
+        json!(Some(description).filter(|text| !text.trim().is_empty())),
+    );
+    let chapters: Vec<String> = video
+        .chapters
+        .iter()
+        .take(YOUTUBE_MAX_CHAPTERS)
+        .map(|chapter| format!("[{}] {}", timecode(chapter.start), chapter.title))
+        .collect();
+    add(
+        "chapters",
+        json!(Some(chapters).filter(|chapters| !chapters.is_empty())),
+    );
+    info
+}
+
+/// What the model must know about gaps in the text of a video.
+fn youtube_notes(result: &YouTubeSummaryResult) -> Vec<String> {
+    let video = &result.video;
+    let mut notes = Vec::new();
+    match &video.transcript {
+        Some(transcript) if !result.transcript.is_empty() => {
+            match transcript.source.as_str() {
+                "speech_recognition" => notes.push(
+                    "The video has no subtitles; the bot recognized its speech. Names and terms can be wrong.".to_owned(),
+                ),
+                "auto_captions" => notes.push(
+                    "The text comes from automatic subtitles. Names and terms can be wrong.".to_owned(),
+                ),
+                _ => {}
+            }
+            if !transcript.complete {
+                let covered = timecode(transcript.covered_seconds.unwrap_or_default());
+                notes.push(format!(
+                    "Only the first {covered} of the video were recognized in time. Tell the user that the rest is not covered."
+                ));
+            }
+            let transcript_cut = result.transcript_cut;
+            match result.summary_covers_seconds {
+                _ if result.summary.is_empty() => {
+                    notes.push("The summary was not made: use the transcript.".to_owned());
+                    if transcript_cut {
+                        notes.push("transcript holds only the beginning of the video. Tell the user that the rest is not covered.".to_owned());
+                    }
+                }
+                Some(end) => notes.push(format!(
+                    "The video is long: summary covers only its first {}. Tell the user that the rest is not covered.",
+                    timecode(end)
+                )),
+                None if transcript_cut => notes.push(
+                    "transcript holds only the beginning of the video; summary covers all of it.".to_owned(),
+                ),
+                None => {}
+            }
+        }
+        _ => {
+            let code = video
+                .transcript_error
+                .as_ref()
+                .map_or("", |gap| gap.code.as_str());
+            notes.push(
+                match code {
+                    "not_finished" => "The stream or premiere has not ended, so there is no text of it yet.",
+                    "too_long_without_captions" => "The video has no subtitles and is longer than 2 hours, which is too long for speech recognition.",
+                    "speech_recognition_failed" => "The video has no subtitles, and recognizing its speech failed.",
+                    code if code.starts_with("captions_") => "The video has subtitles, but YouTube did not give them this time. They may be available later.",
+                    _ => "The video has no subtitles. The bot can recognize speech only in Russian videos.",
+                }
+                .to_owned(),
+            );
+        }
+    }
+    notes
+}
+
+fn dialog_youtube_search_tool_result(query: &str, hits: &[YouTubeSearchHit]) -> ToolResult {
+    let results: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            let mut result = json!({
+                "title": hit.title,
+                "channel": hit.channel,
+                "url": hit.url,
+            });
+            if let Some(duration) = hit.duration_seconds {
+                result["duration"] = json!(timecode(duration));
+            }
+            if let Some(status) = hit
+                .live_status
+                .as_deref()
+                .filter(|status| *status != "not_live")
+            {
+                result["live_status"] = json!(status);
+            }
+            if !hit.description.trim().is_empty() {
+                result["description"] = json!(hit.description);
+            }
+            result
+        })
+        .collect();
+    ToolResult {
+        status: TOOL_RESULT_STATUS_OK.to_owned(),
+        message: format!("{} YouTube videos found", results.len()),
+        data: Some(json!({"query": query, "results": results})),
+        ..ToolResult::default()
     }
 }
 
@@ -3953,6 +4148,7 @@ mod tests {
             RatesSideEffectDispatchResult, RatesSnapshot, RatesToolInvocationContext,
         },
         translate::TranslateProviderFuture,
+        youtube_farm::{YouTubeGap, YouTubeTranscript},
     };
 
     #[derive(Clone, Debug)]
@@ -4330,7 +4526,7 @@ mod tests {
     #[derive(Debug)]
     struct YouTubeSummarizerStub {
         result: Result<YouTubeSummaryResult, String>,
-        calls: Mutex<Vec<String>>,
+        calls: Mutex<Vec<YouTubeRequest>>,
     }
 
     impl YouTubeSummarizerStub {
@@ -4348,7 +4544,7 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<String> {
+        fn calls(&self) -> Vec<YouTubeRequest> {
             match self.calls.lock() {
                 Ok(calls) => calls.clone(),
                 Err(err) => panic!("youtube summarizer calls poisoned: {err}"),
@@ -4357,10 +4553,25 @@ mod tests {
     }
 
     impl YouTubeSummarizer for YouTubeSummarizerStub {
-        fn summarize<'a>(&'a self, video: &'a str) -> YouTubeSummaryFuture<'a> {
+        fn search<'a>(&'a self, query: &'a str) -> YouTubeSearchFuture<'a> {
+            let hits = match query {
+                "пусто" => Vec::new(),
+                _ => vec![YouTubeSearchHit {
+                    url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".to_owned(),
+                    title: query.to_owned(),
+                    channel: "Канал".to_owned(),
+                    duration_seconds: Some(340.0),
+                    live_status: Some("not_live".to_owned()),
+                    ..YouTubeSearchHit::default()
+                }],
+            };
+            Box::pin(async move { Ok(hits) })
+        }
+
+        fn summarize<'a>(&'a self, request: &'a YouTubeRequest) -> YouTubeSummaryFuture<'a> {
             let result = {
                 match self.calls.lock() {
-                    Ok(mut calls) => calls.push(video.to_owned()),
+                    Ok(mut calls) => calls.push(request.clone()),
                     Err(err) => panic!("youtube summarizer calls poisoned: {err}"),
                 }
                 self.result
@@ -4962,18 +5173,48 @@ mod tests {
         Ok(())
     }
 
+    fn youtube(video: &str) -> YouTubeRequest {
+        YouTubeRequest {
+            video: video.to_owned(),
+            comments: false,
+        }
+    }
+
+    fn youtube_video() -> YouTubeVideo {
+        YouTubeVideo {
+            url: "https://www.youtube.com/watch?v=abc123".to_owned(),
+            title: "Сборка ПК".to_owned(),
+            channel: "Канал".to_owned(),
+            published: Some("2026-12-01".to_owned()),
+            duration_seconds: Some(754.0),
+            view_count: Some(1200),
+            chapters: vec![crate::youtube_farm::YouTubeChapter {
+                start: 65.0,
+                title: "Корпус".to_owned(),
+            }],
+            transcript: Some(YouTubeTranscript {
+                source: "subtitles".to_owned(),
+                complete: true,
+                ..YouTubeTranscript::default()
+            }),
+            ..YouTubeVideo::default()
+        }
+    }
+
     #[tokio::test]
     async fn app_dialog_toolbox_formats_youtube_summary_result() -> Result<(), ToolboxError> {
         let summarizer = Arc::new(YouTubeSummarizerStub::successful(YouTubeSummaryResult {
+            video: youtube_video(),
             summary: "<b>short</b>".to_owned(),
             transcript: "full transcript".to_owned(),
+            ..YouTubeSummaryResult::default()
         }));
         let toolbox = toolbox(Some(TranslatorStub {
             result: Ok("ignored".to_owned()),
         }))
         .with_youtube_summarizer(summarizer.clone());
 
-        let result = toolbox.youtube_summary("  abc123  ".to_owned()).await?;
+        let result = toolbox.youtube_summary(youtube("  abc123  ")).await?;
 
         assert_eq!(result.status, TOOL_RESULT_STATUS_OK);
         assert_eq!(result.message, "youtube summary ready");
@@ -4981,11 +5222,120 @@ mod tests {
             result.data,
             Some(json!({
                 "video": "abc123",
+                "info": {
+                    "title": "Сборка ПК",
+                    "channel": "Канал",
+                    "url": "https://www.youtube.com/watch?v=abc123",
+                    "published": "2026-12-01",
+                    "duration": "00:12:34",
+                    "views": 1200,
+                    "chapters": ["[00:01:05] Корпус"],
+                },
                 "summary": "<b>short</b>",
                 "transcript": "full transcript",
             }))
         );
-        assert_eq!(summarizer.calls(), vec!["abc123"]);
+        assert_eq!(summarizer.calls(), vec![youtube("abc123")]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_model_learns_which_part_of_a_video_is_missing() {
+        let result = |source: &str, complete: bool, covers: Option<f64>, summary: &str| {
+            let mut video = youtube_video();
+            video.transcript = Some(YouTubeTranscript {
+                source: source.to_owned(),
+                complete,
+                covered_seconds: Some(600.0),
+                ..YouTubeTranscript::default()
+            });
+            youtube_notes(&YouTubeSummaryResult {
+                video,
+                summary: summary.to_owned(),
+                summary_covers_seconds: covers,
+                transcript: "текст".to_owned(),
+                transcript_cut: true,
+            })
+            .join("\n")
+        };
+        let recognized = result("speech_recognition", false, None, "s");
+        assert!(recognized.contains("first 00:10:00"), "{recognized}");
+        let whole = result("subtitles", true, None, "s");
+        assert!(whole.contains("summary covers all of it"), "{whole}");
+        let long = result("subtitles", true, Some(5400.0), "s");
+        assert!(long.contains("only its first 01:30:00"), "{long}");
+        let bare = result("subtitles", true, None, "");
+        assert!(bare.contains("the rest is not covered"), "{bare}");
+    }
+
+    #[test]
+    fn a_video_without_text_still_gives_its_details_and_the_cause() {
+        let told = |code: &str| {
+            let mut video = youtube_video();
+            video.transcript = None;
+            video.transcript_error = Some(YouTubeGap {
+                code: code.to_owned(),
+                message: String::new(),
+            });
+            dialog_youtube_summary_tool_result(
+                "abc123",
+                &YouTubeSummaryResult {
+                    video,
+                    ..YouTubeSummaryResult::default()
+                },
+            )
+        };
+        let silent = told("no_captions");
+        assert!(
+            silent.message.contains("do not guess"),
+            "{}",
+            silent.message
+        );
+        let data = silent.data.expect("data");
+        assert_eq!(data["info"]["title"], "Сборка ПК");
+        assert!(
+            data["notes"][0]
+                .as_str()
+                .expect("note")
+                .contains("no subtitles")
+        );
+        let live = told("not_finished").data.expect("data");
+        assert!(
+            live["notes"][0]
+                .as_str()
+                .expect("note")
+                .contains("not ended")
+        );
+        let limited = told("captions_rate_limited").data.expect("data");
+        assert!(
+            limited["notes"][0]
+                .as_str()
+                .expect("note")
+                .contains("has subtitles")
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_search_returns_links_and_explains_an_empty_result() -> Result<(), ToolboxError>
+    {
+        let toolbox = toolbox(Some(TranslatorStub {
+            result: Ok("ignored".to_owned()),
+        }))
+        .with_youtube_summarizer(Arc::new(YouTubeSummarizerStub::failed("unused")));
+
+        let found = toolbox.youtube_search(" борщ ".to_owned()).await?;
+        assert_eq!(
+            found.data,
+            Some(json!({"query": "борщ", "results": [{
+                "title": "борщ",
+                "channel": "Канал",
+                "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                "duration": "00:05:40",
+            }]}))
+        );
+
+        let nothing = toolbox.youtube_search("пусто".to_owned()).await?;
+        assert_eq!(nothing.error.expect("error").code, "youtube_search_empty");
         Ok(())
     }
 
@@ -5012,7 +5362,7 @@ mod tests {
         let missing_youtube = toolbox(Some(TranslatorStub {
             result: Ok("ignored".to_owned()),
         }));
-        let youtube_result = missing_youtube.youtube_summary("abc123".to_owned()).await?;
+        let youtube_result = missing_youtube.youtube_summary(youtube("abc123")).await?;
 
         assert_explained_failure(
             &youtube_result,
@@ -5024,7 +5374,7 @@ mod tests {
             result: Ok("ignored".to_owned()),
         }))
         .with_youtube_summarizer(Arc::new(YouTubeSummarizerStub::failed("yt down")));
-        let failed_youtube_result = failed_youtube.youtube_summary("abc123".to_owned()).await?;
+        let failed_youtube_result = failed_youtube.youtube_summary(youtube("abc123")).await?;
 
         assert_explained_failure(&failed_youtube_result, "youtube_summary_failed", "yt down");
         Ok(())
@@ -7347,6 +7697,24 @@ mod tests {
         );
         assert_eq!(queue.records().len(), 10);
         Ok(())
+    }
+
+    #[test]
+    fn a_refusal_by_a_limit_says_that_the_request_will_not_run_by_itself() {
+        for next_step in [
+            DrawImageScheduleRejection::ActiveJobLimit
+                .refusal()
+                .next_step,
+            DrawImageScheduleRejection::RateLimited.refusal().next_step,
+            DrawImageScheduleRejection::EnqueueRateLimited
+                .refusal()
+                .next_step,
+            VideoScheduleRejection::ActiveLimit.refusal().next_step,
+            SongScheduleRejection::ActiveLimit.refusal().next_step,
+        ] {
+            assert!(next_step.contains("сам"), "{next_step}");
+            assert!(next_step.contains("попросить ещё раз"), "{next_step}");
+        }
     }
 
     #[tokio::test]
