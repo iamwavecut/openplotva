@@ -1108,7 +1108,8 @@ fn decode_summary_json(text: &str) -> Result<SummaryJson, YouTubeSummaryError> {
             ));
         }
     };
-    serde_json::from_str(object)
+    // The model sometimes breaks a line inside a string, which JSON forbids.
+    serde_json::from_str(&object.replace(char::is_control, " "))
         .map_err(|error| YouTubeSummaryError::Decode(format!("summary JSON: {error}")))
 }
 
@@ -1445,6 +1446,15 @@ mod tests {
             html,
             "Сборка ПК.\n\n[00:00:05] <b>Вступление</b>\n\n[00:12:34] <b>Блок питания</b>\n• Выбор мощности\n\n<i>Готово.</i>"
         );
+    }
+
+    #[test]
+    fn a_raw_line_break_inside_a_text_does_not_lose_the_summary() {
+        let summary = decode_summary_json(
+            "{\n\"overview\":\"Сборка\nПК.\",\n\"sections\":[],\"conclusion\":\"Готово.\"\n}",
+        )
+        .expect("decode");
+        assert_eq!(summary.overview, "Сборка ПК.");
     }
 
     #[test]
