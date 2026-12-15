@@ -82,14 +82,14 @@ pub async fn run_until(
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let poll = async {
+            interval.tick().await;
+            farm.status().await
+        };
         tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    return;
-                }
-            }
-            _ = interval.tick() => {
-                if let Some(text) = watch.observe(&farm.status().await) {
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            answer = poll => {
+                if let Some(text) = watch.observe(&answer) {
                     notify(&queue, &admin_ids, &text);
                 }
             }
