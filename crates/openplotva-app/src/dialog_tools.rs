@@ -708,8 +708,8 @@ pub struct YouTubeSummaryResult {
     pub video: YouTubeVideo,
     /// Summary HTML/text; empty when there is no transcript or the summary failed.
     pub summary: String,
-    /// Where `summary` ends when it does not cover the whole transcript.
-    pub summary_covers_seconds: Option<f64>,
+    /// Stretches of the video, in seconds, that `summary` leaves out.
+    pub summary_gaps: Vec<(f64, f64)>,
     /// Transcript text with timecodes.
     pub transcript: String,
     /// Whether `transcript` holds only the beginning of the text.
@@ -3923,22 +3923,26 @@ fn youtube_notes(result: &YouTubeSummaryResult) -> Vec<String> {
                     "Only the first {covered} of the video were recognized in time. Tell the user that the rest is not covered."
                 ));
             }
-            let transcript_cut = result.transcript_cut;
-            match result.summary_covers_seconds {
-                _ if result.summary.is_empty() => {
-                    notes.push("The summary was not made: use the transcript.".to_owned());
-                    if transcript_cut {
-                        notes.push("transcript holds only the beginning of the video. Tell the user that the rest is not covered.".to_owned());
-                    }
+            if result.summary.is_empty() {
+                notes.push("The summary was not made: use the transcript.".to_owned());
+                if result.transcript_cut {
+                    notes.push("transcript holds only the beginning of the video. Tell the user that the rest is not covered.".to_owned());
                 }
-                Some(end) => notes.push(format!(
-                    "The video is long: summary covers only its first {}. Tell the user that the rest is not covered.",
-                    timecode(end)
-                )),
-                None if transcript_cut => notes.push(
-                    "transcript holds only the beginning of the video; summary covers all of it.".to_owned(),
-                ),
-                None => {}
+            } else if !result.summary_gaps.is_empty() {
+                let gaps: Vec<String> = result
+                    .summary_gaps
+                    .iter()
+                    .map(|(start, end)| format!("{}–{}", timecode(*start), timecode(*end)))
+                    .collect();
+                notes.push(format!(
+                    "The video is long, and summary leaves out {}. Tell the user that this part is not covered.",
+                    gaps.join(", ")
+                ));
+            } else if result.transcript_cut {
+                notes.push(
+                    "transcript holds only the beginning of the video; summary covers all of it."
+                        .to_owned(),
+                );
             }
         }
         _ => {
@@ -5241,7 +5245,7 @@ mod tests {
 
     #[test]
     fn the_model_learns_which_part_of_a_video_is_missing() {
-        let result = |source: &str, complete: bool, covers: Option<f64>, summary: &str| {
+        let result = |source: &str, complete: bool, gaps: &[(f64, f64)], summary: &str| {
             let mut video = youtube_video();
             video.transcript = Some(YouTubeTranscript {
                 source: source.to_owned(),
@@ -5252,19 +5256,19 @@ mod tests {
             youtube_notes(&YouTubeSummaryResult {
                 video,
                 summary: summary.to_owned(),
-                summary_covers_seconds: covers,
+                summary_gaps: gaps.to_vec(),
                 transcript: "текст".to_owned(),
                 transcript_cut: true,
             })
             .join("\n")
         };
-        let recognized = result("speech_recognition", false, None, "s");
+        let recognized = result("speech_recognition", false, &[], "s");
         assert!(recognized.contains("first 00:10:00"), "{recognized}");
-        let whole = result("subtitles", true, None, "s");
+        let whole = result("subtitles", true, &[], "s");
         assert!(whole.contains("summary covers all of it"), "{whole}");
-        let long = result("subtitles", true, Some(5400.0), "s");
-        assert!(long.contains("only its first 01:30:00"), "{long}");
-        let bare = result("subtitles", true, None, "");
+        let long = result("subtitles", true, &[(0.0, 5400.0)], "s");
+        assert!(long.contains("leaves out 00:00:00–01:30:00"), "{long}");
+        let bare = result("subtitles", true, &[], "");
         assert!(bare.contains("the rest is not covered"), "{bare}");
     }
 

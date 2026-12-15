@@ -37,9 +37,7 @@ use crate::{
 const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const YOUTUBE_SUMMARY_TEMPERATURE: f64 = 0.3;
 /// Time for summarizing the transcript inside a dialog turn; unfinished parts are left out.
-const PARTS_TIMEOUT: Duration = Duration::from_secs(40);
-/// Time for merging the parts; without the merge they are shown one after another.
-const MERGE_TIMEOUT: Duration = Duration::from_secs(15);
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(45);
 /// Parts of a long transcript summarized at the same time.
 const PARALLEL_PARTS: usize = 3;
 
@@ -137,7 +135,7 @@ impl RoutedYouTubeSummarizer {
 }
 
 impl YouTubeSummaryModel for RoutedYouTubeSummarizer {
-    fn complete<'a>(&'a self, stage: YouTubeStage, payload: &'a str) -> YouTubeModelFuture<'a> {
+    fn complete<'a>(&'a self, payload: &'a str) -> YouTubeModelFuture<'a> {
         Box::pin(async move {
             let config = Arc::clone(&self.config);
             let payload = payload.to_owned();
@@ -152,8 +150,7 @@ impl YouTubeSummaryModel for RoutedYouTubeSummarizer {
                         let config = Arc::clone(&config);
                         let payload = payload.clone();
                         async move {
-                            generate_youtube_summary_with_attempt(&config, attempt, stage, &payload)
-                                .await
+                            generate_youtube_summary_with_attempt(&config, attempt, &payload).await
                         }
                     },
                     youtube_summary_retryable,
@@ -207,17 +204,12 @@ impl GeminiYouTubeSummarizer {
         Self { cfg, http }
     }
 
-    async fn generate(
-        &self,
-        stage: YouTubeStage,
-        payload: &str,
-        provider: &str,
-    ) -> Result<String, YouTubeSummaryError> {
+    async fn generate(&self, payload: &str, provider: &str) -> Result<String, YouTubeSummaryError> {
         if self.cfg.api_key.trim().is_empty() {
             return Err(YouTubeSummaryError::MissingGoogleAiKey);
         }
-        let system = openplotva_prompts::read(stage.prompt_name())?;
-        let request = youtube_summary_gemini_request(&system, payload, stage);
+        let system = openplotva_prompts::read(SUMMARY_PROMPT)?;
+        let request = youtube_summary_gemini_request(&system, payload);
         let model = cache_contour_model(&self.cfg.model);
         let url = gemini_generate_url(&self.cfg.base_url, &model)?;
         let trace = YouTubeCallTrace::begin(
@@ -252,7 +244,6 @@ impl GeminiYouTubeSummarizer {
 async fn generate_youtube_summary_with_attempt(
     config: &AppConfig,
     attempt: RoutedAttempt,
-    stage: YouTubeStage,
     payload: &str,
 ) -> Result<String, YouTubeSummaryError> {
     if attempt.protocol == Some(openplotva_llm::provider_schema::Protocol::Genkit) {
@@ -267,13 +258,11 @@ async fn generate_youtube_summary_with_attempt(
                 config.llm.dialog.request_timeout_seconds.max(1) as u64
             ),
         });
-        return summarizer
-            .generate(stage, payload, &attempt.provider_name)
-            .await;
+        return summarizer.generate(payload, &attempt.provider_name).await;
     }
     if routed_attempt_uses_discovery(&attempt) {
         let client = AifarmHttpClient::new(youtube_farm_client_config(config, &attempt)?);
-        return complete_youtube_stage_through_discovery(&client, &attempt, stage, payload).await;
+        return complete_youtube_summary_through_discovery(&client, &attempt, payload).await;
     }
     let client_config = crate::provider_transport::openai_client_for_attempt(
         config,
@@ -286,15 +275,10 @@ async fn generate_youtube_summary_with_attempt(
         },
     )
     .map_err(|error| YouTubeSummaryError::Http(error.to_string()))?;
-    let system = openplotva_prompts::read(stage.prompt_name())?;
+    let system = openplotva_prompts::read(SUMMARY_PROMPT)?;
     let model = &client_config.default_model;
-    let mut request = youtube_summary_openai_request(
-        model,
-        &system,
-        payload,
-        stage,
-        attempt.supports_cache_control(),
-    );
+    let mut request =
+        youtube_summary_openai_request(model, &system, payload, attempt.supports_cache_control());
     let gateway = GatewayRequestFields::from_overrides(&attempt.overrides.extra);
     request.provider = gateway.provider;
     request.reasoning = gateway.reasoning;
@@ -372,14 +356,13 @@ fn routed_attempt_uses_discovery(attempt: &RoutedAttempt) -> bool {
 }
 
 /// Farm models answer through Discovery jobs, not a chat completions URL.
-async fn complete_youtube_stage_through_discovery<T: AifarmHttpTransport>(
+async fn complete_youtube_summary_through_discovery<T: AifarmHttpTransport>(
     client: &AifarmHttpClient<T>,
     attempt: &RoutedAttempt,
-    stage: YouTubeStage,
     payload: &str,
 ) -> Result<String, YouTubeSummaryError> {
-    let system = openplotva_prompts::read(stage.prompt_name())?;
-    let request = youtube_summary_farm_request(attempt, &system, payload, stage);
+    let system = openplotva_prompts::read(SUMMARY_PROMPT)?;
+    let request = youtube_summary_farm_request(attempt, &system, payload);
     let mut ignore_status = |_status: StatusUpdate| {};
     let result = client
         .complete(request, &mut ignore_status)
@@ -422,7 +405,6 @@ fn youtube_summary_farm_request(
     attempt: &RoutedAttempt,
     system: &str,
     payload: &str,
-    stage: YouTubeStage,
 ) -> ChatCompletionRequest {
     let model = attempt.model_name.trim();
     let (temperature, top_p, top_k) = youtube_sampling(model);
@@ -440,7 +422,7 @@ fn youtube_summary_farm_request(
                 ..ChatMessage::default()
             },
         ],
-        max_tokens: stage.max_output_tokens(),
+        max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
         temperature: Some(temperature),
         top_p,
         top_k: top_k.map(f64::from),
@@ -689,11 +671,7 @@ fn trim_youtube_transcript_like_go(transcript: &str) -> String {
     trimmed[..end].to_owned()
 }
 
-fn youtube_summary_gemini_request(
-    system: &str,
-    payload: &str,
-    stage: YouTubeStage,
-) -> GeminiTextRequest {
+fn youtube_summary_gemini_request(system: &str, payload: &str) -> GeminiTextRequest {
     GeminiTextRequest {
         system_instruction: Some(GeminiTextContent {
             role: String::new(),
@@ -708,7 +686,7 @@ fn youtube_summary_gemini_request(
             }],
         }],
         generation_config: GeminiTextGenerationConfig {
-            max_output_tokens: stage.max_output_tokens(),
+            max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
             temperature: YOUTUBE_SUMMARY_TEMPERATURE,
             response_mime_type: "application/json".to_owned(),
         },
@@ -733,7 +711,6 @@ fn youtube_summary_openai_request(
     model: &str,
     system: &str,
     payload: &str,
-    stage: YouTubeStage,
     system_cache_breakpoint: bool,
 ) -> OpenAiChatCompletionRequest {
     let (temperature, top_p, top_k) = youtube_sampling(model);
@@ -754,7 +731,7 @@ fn youtube_summary_openai_request(
                 content: json!(payload),
             },
         ],
-        max_tokens: stage.max_output_tokens(),
+        max_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
         temperature,
         top_p,
         top_k,
@@ -967,7 +944,7 @@ fn http_error_text(error: reqwest::Error) -> YouTubeSummaryError {
 
 /// Longest segment built from merged caption fragments.
 const SEGMENT_MAX_CHARS: usize = 240;
-/// Transcripts longer than this are summarized in parts and merged.
+/// Transcripts longer than this are summarized in parts.
 const SINGLE_CALL_MAX_CHARS: usize = 40_000;
 /// Characters per part of a long transcript.
 const PART_MAX_CHARS: usize = 30_000;
@@ -975,39 +952,15 @@ const PART_MAX_CHARS: usize = 30_000;
 const MAX_SUMMARY_SECTIONS: usize = 12;
 const SUMMARY_TASK_LINE: &str =
     "По транскрипту выше верни JSON с саммари, как описано в инструкции.";
-const MERGE_TASK_LINE: &str =
-    "По частям выше верни один JSON с саммари всего видео, как описано в инструкции.";
-
-/// The model calls of a summary: one per transcript (or per part of a long
-/// one), and a merge call over the parts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum YouTubeStage {
-    Summary,
-    Merge,
-}
-
-impl YouTubeStage {
-    const fn prompt_name(self) -> &'static str {
-        match self {
-            Self::Summary => "youtube/summary_system",
-            Self::Merge => "youtube/merge",
-        }
-    }
-
-    const fn max_output_tokens(self) -> i32 {
-        match self {
-            Self::Summary => 4096,
-            Self::Merge => 8192,
-        }
-    }
-}
+const SUMMARY_PROMPT: &str = "youtube/summary_system";
+const SUMMARY_MAX_OUTPUT_TOKENS: i32 = 4096;
 
 type YouTubeModelFuture<'a> =
     Pin<Box<dyn Future<Output = Result<String, YouTubeSummaryError>> + Send + 'a>>;
 
 /// One summary model call on a summarizer's transport; returns the JSON text.
 trait YouTubeSummaryModel: Send + Sync {
-    fn complete<'a>(&'a self, stage: YouTubeStage, payload: &'a str) -> YouTubeModelFuture<'a>;
+    fn complete<'a>(&'a self, payload: &'a str) -> YouTubeModelFuture<'a>;
 }
 
 /// A merged caption sentence with its id and start time.
@@ -1159,39 +1112,6 @@ fn decode_summary_json(text: &str) -> Result<SummaryJson, YouTubeSummaryError> {
         .map_err(|error| YouTubeSummaryError::Decode(format!("summary JSON: {error}")))
 }
 
-/// User message of the merge call: every part's overview, sections with their
-/// segment ids, and conclusion, then the task.
-fn merge_payload(parts: &[SummaryJson], segments: &[TranscriptSegment]) -> String {
-    let starts: HashMap<&str, f64> = segments
-        .iter()
-        .map(|segment| (segment.id.as_str(), segment.start))
-        .collect();
-    let mut out = String::from("<parts>\n");
-    for (index, part) in parts.iter().enumerate() {
-        out.push_str(&format!("<part index=\"{}\">\n", index + 1));
-        out.push_str(&format!("overview: {}\n", part.overview.trim()));
-        for section in &part.sections {
-            let id = section.segment_id.trim();
-            let Some(start) = starts.get(id) else {
-                continue;
-            };
-            out.push_str(&format!(
-                "[{id} {}] {}: {}\n",
-                timecode(*start),
-                section.title.trim().replace('<', "&lt;"),
-                section.points.join("; ").replace('<', "&lt;")
-            ));
-        }
-        out.push_str(&format!(
-            "conclusion: {}\n</part>\n",
-            part.conclusion.trim()
-        ));
-    }
-    out.push_str("</parts>\n");
-    out.push_str(MERGE_TASK_LINE);
-    out
-}
-
 /// Telegram HTML for a summary. Timecodes come from the segment ids, a section
 /// naming an unknown id is dropped, every text is escaped, and only `<b>` and
 /// `<i>` tags are written.
@@ -1249,12 +1169,12 @@ fn render_summary_html(
 #[derive(Debug, Default)]
 struct TranscriptSummary {
     html: String,
-    /// Where the summarized text ends when the rest did not fit in the time.
-    covered_until: Option<f64>,
+    /// Stretches of the video, in seconds, whose parts were not summarized in time.
+    gaps: Vec<(f64, f64)>,
 }
 
-/// Summarize the segments: one call for a short transcript; for a long one a
-/// call per part and a merge call that keeps at most `MAX_SUMMARY_SECTIONS`.
+/// Summarize the segments: one call for a short transcript, a call per part
+/// for a long one.
 async fn summarize_segments(
     model: &dyn YouTubeSummaryModel,
     segments: &[TranscriptSegment],
@@ -1270,82 +1190,71 @@ async fn summarize_segments(
     };
     let calls: Vec<_> = payloads
         .iter()
-        .map(|payload| model.complete(YouTubeStage::Summary, payload))
+        .enumerate()
+        .map(|(index, payload)| summarize_part(model, index, payload))
         .collect();
-    let mut answers = stream::iter(calls).buffered(PARALLEL_PARTS);
-    let deadline = tokio::time::Instant::now() + PARTS_TIMEOUT;
-    let mut summaries: Vec<SummaryJson> = Vec::new();
-    loop {
-        match tokio::time::timeout_at(deadline, answers.next()).await {
-            Ok(Some(answer)) => match answer.and_then(|text| decode_summary_json(&text)) {
-                Ok(summary) => summaries.push(summary),
-                Err(error) => {
-                    tracing::warn!(%error, "youtube transcript part was not summarized");
-                    break;
-                }
-            },
-            Ok(None) => break,
-            Err(_) => {
-                tracing::warn!(
-                    done = summaries.len(),
-                    total = parts.len(),
-                    "youtube summary ran out of time"
-                );
-                break;
-            }
+    let mut answers = stream::iter(calls).buffer_unordered(PARALLEL_PARTS);
+    let deadline = tokio::time::Instant::now() + SUMMARY_TIMEOUT;
+    let mut summaries: Vec<Option<SummaryJson>> = vec![None; parts.len()];
+    while let Ok(Some((index, answer))) = tokio::time::timeout_at(deadline, answers.next()).await {
+        match answer {
+            Ok(summary) => summaries[index] = Some(summary),
+            Err(error) => tracing::warn!(%error, "youtube transcript part was not summarized"),
         }
     }
-    let html = match summaries.as_slice() {
-        [] => return TranscriptSummary::default(),
-        [summary] => render_summary_html(summary, segments, MAX_SUMMARY_SECTIONS),
-        summaries => match merge_summaries(model, summaries, segments).await {
-            Some(merged) => render_summary_html(&merged, segments, MAX_SUMMARY_SECTIONS),
-            None => render_summary_html(&joined(summaries), segments, usize::MAX),
-        },
+    let end = segments.last().map_or(0.0, |segment| segment.start);
+    let start_of = |index: usize| {
+        parts
+            .get(index)
+            .and_then(|part| part.first())
+            .map_or(end, |segment| segment.start)
+    };
+    let gaps: Vec<(f64, f64)> = summaries
+        .iter()
+        .enumerate()
+        .filter(|(_, summary)| summary.is_none())
+        .map(|(index, _)| (start_of(index), start_of(index + 1)))
+        .collect();
+    if !gaps.is_empty() {
+        tracing::warn!(
+            missing = gaps.len(),
+            total = parts.len(),
+            "youtube summary is incomplete"
+        );
+    }
+    let summaries: Vec<SummaryJson> = summaries.into_iter().flatten().collect();
+    let max_sections = if parts.len() == 1 {
+        MAX_SUMMARY_SECTIONS
+    } else {
+        usize::MAX
     };
     TranscriptSummary {
-        html,
-        covered_until: parts
-            .get(summaries.len())
-            .and_then(|part| part.first())
-            .map(|segment| segment.start),
+        html: render_summary_html(&joined(summaries), segments, max_sections),
+        gaps,
     }
 }
 
-async fn merge_summaries(
+async fn summarize_part(
     model: &dyn YouTubeSummaryModel,
-    summaries: &[SummaryJson],
-    segments: &[TranscriptSegment],
-) -> Option<SummaryJson> {
-    let payload = merge_payload(summaries, segments);
-    let answer =
-        tokio::time::timeout(MERGE_TIMEOUT, model.complete(YouTubeStage::Merge, &payload)).await;
-    match answer.map(|answer| answer.and_then(|text| decode_summary_json(&text))) {
-        Ok(Ok(merged)) => Some(merged),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "youtube summary parts were not merged");
-            None
-        }
-        Err(_) => {
-            tracing::warn!("merging youtube summary parts timed out");
-            None
-        }
-    }
+    index: usize,
+    payload: &str,
+) -> (usize, Result<SummaryJson, YouTubeSummaryError>) {
+    let answer = model.complete(payload).await;
+    (index, answer.and_then(|text| decode_summary_json(&text)))
 }
 
-fn joined(summaries: &[SummaryJson]) -> SummaryJson {
-    SummaryJson {
-        overview: summaries
-            .iter()
-            .map(|summary| summary.overview.trim())
-            .collect::<Vec<_>>()
-            .join(" "),
-        sections: summaries
-            .iter()
-            .flat_map(|summary| summary.sections.iter().cloned())
-            .collect(),
-        conclusion: String::new(),
+/// The summaries of consecutive parts as one; the last part tells the conclusion.
+fn joined(summaries: Vec<SummaryJson>) -> SummaryJson {
+    let mut whole = SummaryJson::default();
+    for summary in summaries {
+        if !whole.overview.is_empty() {
+            whole.overview.push(' ');
+        }
+        whole.overview.push_str(summary.overview.trim());
+        whole.sections.extend(summary.sections);
+        whole.conclusion = summary.conclusion;
     }
+    whole
 }
 
 /// The video with a summary of its transcript. A failed summary does not lose
@@ -1376,7 +1285,7 @@ async fn summary_result(
         transcript_cut: transcript.len() < full.len(),
         video,
         summary: summary.html,
-        summary_covers_seconds: summary.covered_until,
+        summary_gaps: summary.gaps,
         transcript,
     }
 }
@@ -1423,8 +1332,8 @@ mod tests {
     }
 
     #[test]
-    fn youtube_summary_gemini_request_asks_for_json_within_the_stage_budget() {
-        let request = youtube_summary_gemini_request("sys", "payload", YouTubeStage::Summary);
+    fn youtube_summary_gemini_request_asks_for_json_within_the_budget() {
+        let request = youtube_summary_gemini_request("sys", "payload");
         let value = serde_json::to_value(&request).expect("json");
 
         assert_eq!(value["systemInstruction"]["parts"][0]["text"], "sys");
@@ -1436,20 +1345,11 @@ mod tests {
             value["generationConfig"]["responseMimeType"],
             "application/json"
         );
-        let merge = youtube_summary_gemini_request("sys", "payload", YouTubeStage::Merge);
-        let merge = serde_json::to_value(&merge).expect("json");
-        assert_eq!(merge["generationConfig"]["maxOutputTokens"], 8192);
     }
 
     #[test]
     fn youtube_summary_openai_request_uses_family_sampling_without_a_response_format() {
-        let request = youtube_summary_openai_request(
-            "gpt-5-mini",
-            "sys",
-            "payload",
-            YouTubeStage::Summary,
-            false,
-        );
+        let request = youtube_summary_openai_request("gpt-5-mini", "sys", "payload", false);
         let value = serde_json::to_value(&request).expect("json");
 
         assert_eq!(value["model"], "gpt-5-mini");
@@ -1461,15 +1361,9 @@ mod tests {
         assert!(value.get("response_format").is_none(), "{value}");
         assert!(value.get("reasoning").is_none(), "{value}");
 
-        let qwen = youtube_summary_openai_request(
-            "qwen3.6-27b",
-            "sys",
-            "payload",
-            YouTubeStage::Merge,
-            false,
-        );
+        let qwen = youtube_summary_openai_request("qwen3.6-27b", "sys", "payload", false);
         let qwen = serde_json::to_value(&qwen).expect("json");
-        assert_eq!(qwen["max_tokens"], 8192);
+        assert_eq!(qwen["max_tokens"], 4096);
         assert_eq!(qwen["temperature"], 0.7);
         assert_eq!(qwen["top_p"], 0.8);
         assert_eq!(qwen["top_k"], 20);
@@ -1481,7 +1375,6 @@ mod tests {
             "gpt-5-mini",
             "sys",
             "payload",
-            YouTubeStage::Summary,
             true,
         ))
         .expect("json");
@@ -1495,7 +1388,6 @@ mod tests {
             "gpt-5-mini",
             "sys",
             "payload",
-            YouTubeStage::Summary,
             false,
         ))
         .expect("json");
@@ -1613,85 +1505,30 @@ mod tests {
         );
     }
 
+    /// Summarizes every part except `stuck`, which never finishes.
     struct ScriptedModel {
-        calls: std::sync::Mutex<Vec<(YouTubeStage, String)>>,
+        stuck: Option<usize>,
+        calls: std::sync::Mutex<Vec<String>>,
     }
 
-    impl YouTubeSummaryModel for ScriptedModel {
-        fn complete<'a>(&'a self, stage: YouTubeStage, payload: &'a str) -> YouTubeModelFuture<'a> {
-            Box::pin(async move {
-                let mut calls = self.calls.lock().expect("calls");
-                calls.push((stage, payload.to_owned()));
-                let first_id = payload
-                    .split('[')
-                    .nth(1)
-                    .and_then(|rest| rest.split(' ').next())
-                    .unwrap_or("s1")
-                    .to_owned();
-                Ok(json!({
-                    "overview": format!("часть {}", calls.len()),
-                    "sections": [{"segment_id": first_id, "title": "Раздел", "points": ["пункт"]}],
-                    "conclusion": "итог"
-                })
-                .to_string())
-            })
+    impl ScriptedModel {
+        fn new(stuck: Option<usize>) -> Self {
+            Self {
+                stuck,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
         }
     }
 
-    #[tokio::test]
-    async fn long_transcript_is_chunked_and_merged() {
-        let lines: Vec<TranscriptLine> = (0..3000)
-            .map(|index| {
-                caption(
-                    f64::from(index) * 3.6,
-                    "длинная фраза о сборке компьютера и выборе деталей для него.",
-                )
-            })
-            .collect();
-        let segments = transcript_segments(&lines);
-        assert!(transcript_parts(&segments).len() > 1);
-        let model = ScriptedModel {
-            calls: std::sync::Mutex::new(Vec::new()),
-        };
-
-        let TranscriptSummary {
-            html,
-            covered_until,
-        } = summarize_segments(&model, &segments).await;
-        assert_eq!(covered_until, None);
-
-        let calls = model.calls.lock().expect("calls");
-        let parts = calls
-            .iter()
-            .filter(|(stage, _)| *stage == YouTubeStage::Summary)
-            .count();
-        assert_eq!(parts, transcript_parts(&segments).len());
-        assert_eq!(
-            calls.last().map(|(stage, _)| *stage),
-            Some(YouTubeStage::Merge)
-        );
-        assert!(
-            calls
-                .last()
-                .expect("merge")
-                .1
-                .contains("<part index=\"1\">")
-        );
-        assert!(html.starts_with("часть"), "{html}");
-        assert!(html.contains("<b>Раздел</b>"), "{html}");
-    }
-
-    /// Answers the first `parts` parts and never finishes the rest, the merge included.
-    struct SlowModel {
-        parts: usize,
-        asked: std::sync::atomic::AtomicUsize,
-    }
-
-    impl YouTubeSummaryModel for SlowModel {
-        fn complete<'a>(&'a self, stage: YouTubeStage, payload: &'a str) -> YouTubeModelFuture<'a> {
+    impl YouTubeSummaryModel for ScriptedModel {
+        fn complete<'a>(&'a self, payload: &'a str) -> YouTubeModelFuture<'a> {
             Box::pin(async move {
-                let index = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if stage == YouTubeStage::Merge || index >= self.parts {
+                let index = {
+                    let mut calls = self.calls.lock().expect("calls");
+                    calls.push(payload.to_owned());
+                    calls.len() - 1
+                };
+                if self.stuck == Some(index) {
                     std::future::pending::<()>().await;
                 }
                 let first_id = payload
@@ -1701,15 +1538,15 @@ mod tests {
                     .expect("segment id");
                 Ok(json!({
                     "overview": format!("часть {}.", index + 1),
-                    "sections": [{"segment_id": first_id, "title": "Раздел", "points": []}],
+                    "sections": [{"segment_id": first_id, "title": "Раздел", "points": ["пункт"]}],
+                    "conclusion": format!("итог {}", index + 1),
                 })
                 .to_string())
             })
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn finished_parts_survive_when_time_runs_out() {
+    fn long_segments() -> Vec<TranscriptSegment> {
         let lines: Vec<TranscriptLine> = (0..3000)
             .map(|index| {
                 caption(
@@ -1718,28 +1555,50 @@ mod tests {
                 )
             })
             .collect();
-        let segments = transcript_segments(&lines);
-        let parts = transcript_parts(&segments);
-        let model = SlowModel {
-            parts: 2,
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        };
+        transcript_segments(&lines)
+    }
+
+    #[tokio::test]
+    async fn a_long_transcript_is_summarized_in_parts() {
+        let segments = long_segments();
+        let parts = transcript_parts(&segments).len();
+        assert!(parts > 2);
+        let model = ScriptedModel::new(None);
 
         let summary = summarize_segments(&model, &segments).await;
 
+        let calls = model.calls.lock().expect("calls");
+        assert_eq!(calls.len(), parts);
+        assert!(calls[0].starts_with(&format!("<transcript part=\"1\" of=\"{parts}\">")));
+        assert!(summary.gaps.is_empty());
         assert!(
             summary.html.starts_with("часть 1. часть 2."),
             "{}",
             summary.html
         );
-        assert_eq!(summary.html.matches("<b>Раздел</b>").count(), 2);
-        assert_eq!(summary.covered_until, Some(parts[2][0].start));
+        assert_eq!(summary.html.matches("<b>Раздел</b>").count(), parts);
+        assert!(summary.html.ends_with(&format!("<i>итог {parts}</i>")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_part_does_not_take_the_finished_ones_with_it() {
+        let segments = long_segments();
+        let parts = transcript_parts(&segments);
+
+        let summary = summarize_segments(&ScriptedModel::new(Some(0)), &segments).await;
+
+        assert!(summary.html.starts_with("часть 2."), "{}", summary.html);
+        assert_eq!(
+            summary.html.matches("<b>Раздел</b>").count(),
+            parts.len() - 1
+        );
+        assert_eq!(summary.gaps, [(parts[0][0].start, parts[1][0].start)]);
     }
 
     struct BrokenModel;
 
     impl YouTubeSummaryModel for BrokenModel {
-        fn complete<'a>(&'a self, _: YouTubeStage, _: &'a str) -> YouTubeModelFuture<'a> {
+        fn complete<'a>(&'a self, _: &'a str) -> YouTubeModelFuture<'a> {
             Box::pin(async { Ok("not json".to_owned()) })
         }
     }
@@ -1789,13 +1648,7 @@ mod tests {
                 request_kind: "openai.chat.completions",
             },
             "summary-model",
-            &youtube_summary_openai_request(
-                "summary-model",
-                "system",
-                "0.5: hello",
-                YouTubeStage::Summary,
-                false,
-            ),
+            &youtube_summary_openai_request("summary-model", "system", "0.5: hello", false),
         );
         let artifact = youtube_trace_artifact(
             trace.artifact,
@@ -1827,7 +1680,7 @@ mod tests {
                 request_kind: "gemini.generateContent",
             },
             "gemini-model",
-            &youtube_summary_gemini_request("system", "0.5: hello", YouTubeStage::Summary),
+            &youtube_summary_gemini_request("system", "0.5: hello"),
         );
         let artifact = youtube_trace_artifact(
             trace.artifact,
@@ -1926,11 +1779,10 @@ mod tests {
 
     #[test]
     fn farm_request_keeps_thinking_off_unless_the_route_asks() {
-        let request =
-            youtube_summary_farm_request(&farm_attempt(), "sys", "payload", YouTubeStage::Merge);
+        let request = youtube_summary_farm_request(&farm_attempt(), "sys", "payload");
 
         assert_eq!(request.model, "qwen3.8-27b");
-        assert_eq!(request.max_tokens, 8192);
+        assert_eq!(request.max_tokens, 4096);
         assert_eq!(request.temperature, Some(0.7));
         assert_eq!(request.top_p, Some(0.8));
         assert_eq!(request.top_k, Some(20.0));
@@ -1950,8 +1802,7 @@ mod tests {
             },
             ..farm_attempt()
         };
-        let request =
-            youtube_summary_farm_request(&thinking, "sys", "payload", YouTubeStage::Summary);
+        let request = youtube_summary_farm_request(&thinking, "sys", "payload");
         assert_eq!(request.max_tokens, 4096);
         assert_eq!(
             request.chat_template_kwargs,
@@ -2004,7 +1855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn farm_stage_is_submitted_as_a_discovery_job() {
+    async fn the_summary_is_submitted_as_a_discovery_job() {
         use base64::Engine as _;
         let base64 = base64::engine::general_purpose::STANDARD;
         let answer = base64.encode(
@@ -2035,14 +1886,9 @@ mod tests {
             transport,
         );
 
-        let text = complete_youtube_stage_through_discovery(
-            &client,
-            &attempt,
-            YouTubeStage::Summary,
-            "0.5: hello",
-        )
-        .await
-        .expect("summary");
+        let text = complete_youtube_summary_through_discovery(&client, &attempt, "0.5: hello")
+            .await
+            .expect("summary");
 
         assert_eq!(text, "{\"summary\":\"ok\"}");
         let requests = probe.requests();
@@ -2089,13 +1935,7 @@ mod tests {
         attempt.provider_endpoint = Some(format!("http://{address}/custom-gemini"));
         attempt.provider_api_key_ref = Some("PATH".into());
         assert!(!routed_attempt_uses_discovery(&attempt));
-        let result = generate_youtube_summary_with_attempt(
-            &config,
-            attempt,
-            YouTubeStage::Summary,
-            "0.5: hello",
-        )
-        .await;
+        let result = generate_youtube_summary_with_attempt(&config, attempt, "0.5: hello").await;
         server.abort();
         assert_eq!(result.expect("Gemini summary"), "{\"summary\":\"ok\"}");
         let seen = seen.lock().expect("seen");
@@ -2172,14 +2012,9 @@ mod tests {
             ..farm_attempt()
         };
 
-        let text = generate_youtube_summary_with_attempt(
-            &config,
-            attempt,
-            YouTubeStage::Summary,
-            "0.5: hello",
-        )
-        .await
-        .expect("summary");
+        let text = generate_youtube_summary_with_attempt(&config, attempt, "0.5: hello")
+            .await
+            .expect("summary");
 
         server.abort();
         assert_eq!(text, "{\"summary\":\"ok\"}");

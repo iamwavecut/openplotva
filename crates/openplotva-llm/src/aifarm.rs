@@ -9550,7 +9550,7 @@ mod tests {
         let prompt = build_system_prompt_with_tool_prompt(&base_input(), ToolPromptMode::Native)?;
         assert!(prompt.contains("собеседник в живом Telegram-чате"));
         assert!(prompt.contains("native tool_calls по JSON-схемам"));
-        assert!(prompt.contains("прочитай именно её через crawl_url"));
+        assert!(prompt.contains("видео YouTube через youtube_summary, остальное через crawl_url"));
         assert!(!prompt.contains("<tools>"));
         assert!(!prompt.contains("<arg name="));
         assert!(!prompt.contains("<search_citations>"));

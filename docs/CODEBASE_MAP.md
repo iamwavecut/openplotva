@@ -398,7 +398,7 @@ queueing glue).
 | `agent_runtime.rs` (~1.5k) | `Reasoner`/`AgentTools` adapters; image agent optimizer provider; `SongContextGatherer` (history + memory context for the song director) |
 | `history_summary.rs` (~1.7k) | Chat-history summary service (edge pre-summary cascade, AIFarm↔GenKit fallback) |
 | `embedder.rs` | Discovery-routed embedder + process-wide cooling circuit breaker (shared by retrieval/shield/consolidation) |
-| `youtube_farm.rs` / `youtube_watch.rs` | Client of the farm's `youtube-api` (yt-dlp) through Discovery: video details, transcript, comments, search; worker that tells the admins when the farm stops reading YouTube and when it recovers. `youtube.rs` summarizes the transcript |
+| `youtube_farm.rs` / `youtube_watch.rs` | Client of the farm's `youtube-api` (yt-dlp) through Discovery: video details, transcript, comments, search; worker that tells the admins when the farm stops reading YouTube and when it recovers. `youtube.rs` summarizes the transcript, a long one in parallel parts |
 
 ---
 
