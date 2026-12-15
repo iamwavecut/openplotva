@@ -316,6 +316,8 @@ fn session_native_tools(
         .collect()
 }
 
+const REFERENCE_READ_FIRST: &str = "reference_read_first";
+
 fn is_generation_tool(name: &str) -> bool {
     matches!(
         name,
@@ -335,7 +337,11 @@ fn pending_generation_tool<'a>(
                 && call.output.as_ref().is_none_or(|output| {
                     !matches!(
                         output["error"]["code"].as_str(),
-                        Some("image_caption_required" | "video_caption_required")
+                        Some(
+                            "image_caption_required"
+                                | "video_caption_required"
+                                | REFERENCE_READ_FIRST
+                        )
                     )
                 })
         })
@@ -1413,6 +1419,8 @@ where
         let mut batch_side_effects: Vec<QueuedSideEffect> = Vec::new();
         let mut batch_results = Vec::with_capacity(step.tool_calls.len());
         let mut only_repeated_calls = !step.tool_calls.is_empty();
+        // Set once this reply holds a media result that its later generation calls could not use.
+        let mut blind_generation: Option<ToolResult> = None;
         for (call_index, call) in step.tool_calls.iter().enumerate() {
             if !matches!(
                 call.step.step.as_str(),
@@ -1457,11 +1465,71 @@ where
                 &media_reference_aliases,
             );
             let mut budget_extension_granted = false;
+            if blind_generation.is_none()
+                && is_generation_tool(&call.step.step)
+                && budget.remaining(
+                    ctx.now
+                        + TimeDuration::try_from(processing_started.elapsed()).unwrap_or_default(),
+                ) > TOOL_RESERVE
+            {
+                let mut reads = undescribed_picture_reads(base_input, &tool_context, &call.step);
+                reads.retain(|read| {
+                    !tool_result_cache.contains_key(&semantic_tool_call_key(
+                        active_params.message_id,
+                        &read.step,
+                        &media_reference_aliases,
+                    ))
+                });
+                reads.truncate(
+                    openplotva_agent::MAX_TOOL_CALLS.saturating_sub(agent.tool_attempts) as usize,
+                );
+                if !reads.is_empty() {
+                    agent.tool_attempts += reads.len() as u32;
+                    let results = execute_parallel_understand_media_calls(
+                        &reads,
+                        0,
+                        cfg,
+                        &tool_context,
+                        active_params.message_id,
+                        &media_reference_aliases,
+                        &tool_result_cache,
+                        &mut budget,
+                        processing_started,
+                        ctx.now,
+                    )
+                    .await;
+                    for (index, read) in results {
+                        let key = semantic_tool_call_key(
+                            active_params.message_id,
+                            &reads[index].step,
+                            &media_reference_aliases,
+                        );
+                        blind_generation
+                            .get_or_insert_with(reference_read_first_result)
+                            .data
+                            .get_or_insert_with(|| serde_json::json!({"media": []}))["media"]
+                            .as_array_mut()
+                            .expect("media is an array")
+                            .push(serde_json::json!({
+                                "file_id": reads[index].step.file_id,
+                                "visual_description": read.result.data.as_ref().map(|data| &data["visual_description"]),
+                                "error": read.result.error.as_ref().map(|error| &error.reason),
+                            }));
+                        tool_result_cache.insert(key, (call.id.clone(), read.result));
+                    }
+                    only_repeated_calls = false;
+                }
+            }
             let remaining = budget.remaining(
                 ctx.now + TimeDuration::try_from(processing_started.elapsed()).unwrap_or_default(),
             );
             let (result, tool_duration_ms, executed) = if let Some(prepared) = parallel_media_results.remove(&call_index) {
                 (prepared.result, prepared.duration_ms, true)
+            } else if let Some(result) = blind_generation
+                .as_ref()
+                .filter(|_| is_generation_tool(&call.step.step))
+            {
+                (result.clone(), 0, false)
             } else if !agent
                 .admit_tool(std::time::Duration::try_from(remaining).unwrap_or_default())
             {
@@ -1517,6 +1585,14 @@ where
             };
             if executed {
                 only_repeated_calls = false;
+            }
+            if call.step.step == STEP_UNDERSTAND_MEDIA && (executed || result.error.is_some()) {
+                blind_generation.get_or_insert_with(|| {
+                    ToolResult::failed(
+                        "generation_waits_for_media",
+                        "Not started: this call was written before the understand_media result was known. Read that result first, then call the generation tool again alone, with the actual content of the media in the request. If the media could not be read, ask the user to send it.",
+                    )
+                });
             }
             if executed && effect_tool(&call.step.step)
                 && let Err(error) = persist_agent_event(queue, effects, ctx.item_id, "agent_effect", BTreeMap::from([("key".into(), semantic_key.clone()), ("gift".into(), call.step.gift.to_string()), ("result".into(), serde_json::to_string(&result).expect("serializable tool result"))]), failure_now).await {
@@ -1673,6 +1749,54 @@ where
         }
         next_step!()
     }).await
+}
+
+fn reference_read_first_result() -> ToolResult {
+    ToolResult::failed(
+        REFERENCE_READ_FIRST,
+        "Not started: the request was written before anyone looked at these pictures. Their content is in data.media. Call the same tool again with the same file_ids and a request that fits what the pictures show.",
+    )
+}
+
+/// Reads for the pictures this generation will use that the dialog shows without a description.
+fn undescribed_picture_reads(
+    input: &DialogInput,
+    context: &ToolContext,
+    step: &ToolStep,
+) -> Vec<ChatStepToolCall> {
+    if step.step == STEP_GENERATE_SONG {
+        return Vec::new();
+    }
+    let described = input
+        .history
+        .iter()
+        .map(|message| &message.meta)
+        .chain(std::iter::once(&input.message.meta))
+        .filter(|meta| !meta.vision_description.trim().is_empty())
+        .flat_map(|meta| &meta.attachments)
+        .map(|attachment| attachment.file_unique_id.as_str())
+        .chain(
+            input
+                .multimodal_images
+                .iter()
+                .map(|image| image.file_unique_id.as_str()),
+        )
+        .collect::<BTreeSet<_>>();
+    crate::dialog_tools::selected_image_attachments(context, &step.file_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|image| image.file_unique_id)
+        .filter(|id| !id.is_empty() && !described.contains(id.as_str()))
+        .map(|file_id| ChatStepToolCall {
+            id: String::new(),
+            step: ToolStep {
+                step: STEP_UNDERSTAND_MEDIA.to_owned(),
+                file_id,
+                ..ToolStep::default()
+            },
+            salvaged: false,
+        })
+        .collect()
 }
 
 fn extend_context_images(

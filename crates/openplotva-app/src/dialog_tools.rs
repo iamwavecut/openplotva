@@ -3274,7 +3274,7 @@ fn video_picture_attachments(req: &VideoRequest) -> Result<Vec<ChatAttachment>, 
 const MAX_VIDEO_PICTURES: usize = 3;
 
 /// Pictures named by `file_ids`, or else the current message's pictures with their media group.
-fn selected_image_attachments(
+pub(crate) fn selected_image_attachments(
     context: &openplotva_dialog::ToolContext,
     file_ids: &[String],
 ) -> Result<Vec<ChatAttachment>, String> {

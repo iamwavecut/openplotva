@@ -552,10 +552,6 @@ pub fn select_history_messages_for_context(
             thread_id,
         );
     }
-    if !should_include_reply_ancestors(&selected, trigger_message_id) {
-        return selected;
-    }
-
     let by_id = index_history_messages_by_id(turns);
     let ancestors =
         collect_history_reply_ancestors(&by_id, trigger_message_id, REPLY_CHAIN_EXTRA_DEPTH);
@@ -691,10 +687,6 @@ fn history_message_is_after(message: &HistoryMessage, trigger: &HistoryMessage) 
         return message_at > trigger_at;
     }
     message.message_id > trigger.message_id
-}
-
-fn should_include_reply_ancestors(selected: &[HistoryMessage], trigger_message_id: i32) -> bool {
-    !selected.is_empty() && trigger_message_id != 0 && REPLY_CHAIN_EXTRA_DEPTH > 0
 }
 
 fn append_missing_history_messages(
@@ -1020,6 +1012,41 @@ mod tests {
         assert_eq!(
             got.iter().map(|turn| turn.message_id).collect::<Vec<_>>(),
             vec![3, 4]
+        );
+    }
+
+    #[test]
+    fn select_history_messages_for_context_keeps_the_reply_root_of_a_new_thread() {
+        let turns = vec![
+            HistoryMessage {
+                message_id: 5,
+                thread_id: 3,
+                text: "trigger".to_owned(),
+                reply_to_id: 3,
+                timestamp: ts(105),
+                ..HistoryMessage::default()
+            },
+            HistoryMessage {
+                message_id: 4,
+                thread_id: 0,
+                text: "outside the thread".to_owned(),
+                timestamp: ts(104),
+                ..HistoryMessage::default()
+            },
+            HistoryMessage {
+                message_id: 3,
+                thread_id: 0,
+                text: "video root".to_owned(),
+                timestamp: ts(103),
+                ..HistoryMessage::default()
+            },
+        ];
+
+        let got = select_llm_history_messages_for_context(&turns, 10, 5, 3);
+
+        assert_eq!(
+            got.iter().map(|turn| turn.message_id).collect::<Vec<_>>(),
+            vec![3]
         );
     }
 

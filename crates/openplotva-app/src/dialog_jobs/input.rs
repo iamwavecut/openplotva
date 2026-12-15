@@ -934,6 +934,19 @@ pub(crate) fn canonical_dialog_job_params(
             .unwrap_or_default()
             .to_owned();
     }
+    // Stored history keeps only quoted images and audio; the job has every quoted file.
+    for quoted in dialog_meta_from_value(&scheduled.meta).attachments {
+        if quoted.source == "quoted"
+            && !quoted.file_unique_id.is_empty()
+            && !message
+                .meta
+                .attachments
+                .iter()
+                .any(|stored| stored.file_unique_id == quoted.file_unique_id)
+        {
+            message.meta.attachments.push(quoted);
+        }
+    }
     let mut params = scheduled.clone();
     params.message_text = message.text;
     params.original_text = message.original_text;
@@ -1583,6 +1596,60 @@ mod context_artifact_tests {
             assert_eq!(input.message.text, text);
             assert_eq!(input.user.id, user_id);
         }
+    }
+
+    #[test]
+    fn canonical_trigger_keeps_quoted_media_that_history_does_not_store() {
+        let attachment = |kind: &str, source: &str, id: &str| openplotva_core::ChatAttachment {
+            kind: kind.to_owned(),
+            source: source.to_owned(),
+            file_unique_id: id.to_owned(),
+            ..Default::default()
+        };
+        let scheduled = DialogJobParams {
+            chat_id: -100,
+            message_id: 7,
+            user_id: 42,
+            user_full_name: "User".into(),
+            message_text: "make a new video from this one".into(),
+            original_text: String::new(),
+            meta: serde_json::to_value(ChatMessageMeta {
+                attachments: vec![
+                    attachment("image", "message", "replaced-by-an-edit"),
+                    attachment("image", "quoted", "photo"),
+                    attachment("video", "quoted", "video"),
+                ],
+                ..Default::default()
+            })
+            .expect("scheduled meta"),
+            max_output_tokens: 321,
+            thread_id: Some(3),
+        };
+
+        let canonical = canonical_dialog_job_params(
+            &scheduled,
+            HistoryMessage {
+                user_id: 42,
+                text: "make a new video from this one".into(),
+                meta: ChatMessageMeta {
+                    attachments: vec![attachment("image", "quoted", "photo")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let input = dialog_input_from_job_params_at(&canonical, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            input
+                .message
+                .meta
+                .attachments
+                .iter()
+                .map(|item| (item.kind.as_str(), item.file_unique_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("image", "photo"), ("video", "video")]
+        );
     }
 
     #[test]
