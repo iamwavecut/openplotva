@@ -2465,21 +2465,28 @@ where
             content: message.content,
         })
         .collect();
-        let content = self
-            .generate_json(
-                AifarmStructuredJsonRequest {
-                    name: openplotva_media::video::VIDEO_OPTIMIZER_TOOL_NAME.to_owned(),
-                    messages,
-                    schema: openplotva_media::video::video_optimizer_schema(&target),
-                    max_tokens: aifarm_optimizer_max_tokens(1),
-                    temperature: 0.3,
-                    ..AifarmStructuredJsonRequest::default()
-                },
-                on_status,
-            )
-            .await?;
-        openplotva_media::video::decode_video_optimize_payload(&content)
-            .map_err(|source| AifarmMediaOptimizerError::VideoPrompt { source })
+        let mut generation = AifarmStructuredJsonRequest {
+            name: openplotva_media::video::VIDEO_OPTIMIZER_TOOL_NAME.to_owned(),
+            messages,
+            schema: openplotva_media::video::video_optimizer_schema(&target),
+            max_tokens: aifarm_optimizer_max_tokens(1),
+            temperature: 0.3,
+            ..Default::default()
+        };
+        let content = self.generate_json(generation.clone(), on_status).await?;
+        match target.decode_prompt(&content) {
+            Err(openplotva_media::video::VideoOptimizeError::MissingPicture(index)) => {
+                // Correct the text before any video work. Each source keeps its original index.
+                if let Value::String(description) =
+                    &mut generation.schema["properties"]["prompt"]["description"]
+                {
+                    description.push_str(&format!(" The previous prompt omitted <Picture {index}>. Include it with all other references."));
+                }
+                let corrected = self.generate_json(generation, on_status).await?;
+                Ok(target.decode_prompt(&corrected)?)
+            }
+            result => Ok(result?),
+        }
     }
 
     fn request(&self, request: AifarmStructuredJsonRequest) -> ChatCompletionRequest {
@@ -8554,6 +8561,59 @@ mod tests {
             .optimize_image_edit_prompt("cat", &[], Default::default(), &mut |_| {})
             .await?;
         assert_eq!(edit.outputs[0].chars().count(), limit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn album_video_optimizer_repairs_missing_picture_links_before_rendering()
+    -> Result<(), Box<dyn Error>> {
+        use openplotva_media::video::{VideoPictureRole, VideoPromptTarget};
+        let response = |prompt: &str, verdict: &str| {
+            Ok(json_response(json!({
+                "choices": [{"message": {"role":"assistant","content":json!({
+                    "nsfw_result": verdict, "prompt": prompt
+                }).to_string()}}]
+            })))
+        };
+        let partial = "<Subject 1> is the cat in <Picture 1>.";
+        let complete = "<Subject 1> is the cat in <Picture 1> and <Picture 2>.";
+        let transport = FakeTransport::new(vec![
+            response(partial, "safe"),
+            response(complete, "safe"),
+            response(partial, "safe"),
+            response(partial, "safe"),
+            response("", "forbidden"),
+        ]);
+        let generator = AifarmStructuredJsonGenerator::with_transport(
+            AifarmStructuredJsonConfig {
+                client: AifarmClientConfig {
+                    direct_url: "https://llm.example/v1/chat/completions".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            transport,
+        );
+        let target = VideoPromptTarget {
+            sound: true,
+            pictures: vec!["Cat in profile".into(), "Same cat facing forward".into()],
+            picture_role: VideoPictureRole::References,
+            ..Default::default()
+        };
+        let optimize = || async {
+            generator
+                .optimize_video_prompt("Cat running", "", target.clone(), &mut |_| {})
+                .await
+        };
+        assert_eq!(optimize().await?.prompt, complete);
+        assert!(matches!(
+            optimize().await,
+            Err(AifarmMediaOptimizerError::VideoPrompt { .. })
+        ));
+        assert_eq!(
+            optimize().await?.nsfw_result,
+            openplotva_media::NsfwResult::Forbidden
+        );
         Ok(())
     }
 

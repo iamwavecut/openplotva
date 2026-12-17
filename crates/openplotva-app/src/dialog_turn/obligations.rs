@@ -885,6 +885,8 @@ fn failure_cause(error: Option<&str>) -> &'static str {
     let error = error.unwrap_or_default();
     if error.starts_with("send ") {
         "the generation finished, but Telegram did not accept the result for this chat"
+    } else if error.starts_with(crate::video_jobs::VIDEO_PICTURE_UNAVAILABLE) {
+        "the bot could not load all source pictures, so it did not start the video"
     } else if crate::tool_errors::is_timeout(error) {
         GENERATION_TOO_LONG
     } else {
