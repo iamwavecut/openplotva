@@ -407,6 +407,62 @@ fn replaces_pending_generation_request(pending: bool, requested_tool: &str, text
         })
 }
 
+/// Telegram delivers the remaining items of an album as separate messages. They
+/// contribute pictures, but cannot move the reply target or erase the caption.
+fn album_continuation(context: &ToolContext, text: &str, meta: &Value) -> bool {
+    text.trim().is_empty()
+        && meta["attachments"].as_array().is_some_and(|attachments| {
+            attachments.iter().any(|attachment| {
+                attachment["source"] != "quoted"
+                    && attachment["media_group_id"].as_str().is_some_and(|group| {
+                        !group.is_empty()
+                            && context.message_meta.attachments.iter().any(|current| {
+                                current.source != "quoted" && current.media_group_id == group
+                            })
+                    })
+            })
+        })
+}
+
+/// Album items may arrive while the provider writes its tool call. Read only
+/// siblings here. The next round still observes new instructions in order.
+async fn refresh_generation_album(
+    context: &mut ToolContext,
+    params: &openplotva_taskman::DialogJobParams,
+    materializer: &(impl crate::dialog_jobs::DialogInputMaterializer + Sync + ?Sized),
+    after: i32,
+) {
+    if !context.message_meta.attachments.iter().any(|item| {
+        item.kind == "image" && item.source != "quoted" && !item.media_group_id.is_empty()
+    }) {
+        return;
+    }
+    let Ok(Ok(messages)) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        materializer.observe_dialog_messages(params, after),
+    )
+    .await
+    else {
+        tracing::warn!(
+            message_id = context.message_id,
+            "could not refresh the generation album"
+        );
+        return;
+    };
+    for message in messages {
+        let payload = &message["message"];
+        if message["user_id"].as_i64() == Some(params.user_id)
+            && album_continuation(
+                context,
+                payload["text"].as_str().unwrap_or_default(),
+                &payload["meta"],
+            )
+        {
+            remember_context_images(context, &message);
+        }
+    }
+}
+
 fn adopt_generation_request(context: &mut ToolContext, message_id: i32, text: &str, meta: &Value) {
     let meta = serde_json::from_value::<openplotva_core::ChatMessageMeta>(meta.clone())
         .unwrap_or_default();
@@ -726,10 +782,10 @@ where
                     agent.observed_message_id = agent.observed_message_id.max(id);
                 }
                 let same_author = message["user_id"].as_i64() == Some(active_params.user_id);
-                message["can_change_task"] = Value::Bool(same_author);
                 let payload = message.get("message").unwrap_or(&message);
                 let text = payload["text"].as_str().unwrap_or_default();
-                if same_author
+                let can_change_task = same_author && !album_continuation(&tool_context, text, &payload["meta"]);
+                if can_change_task
                     && let Some(id) = message_id.filter(|id| *id > tool_context.message_id)
                     && replaces_pending_generation_request(
                         pending_generation_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
@@ -740,6 +796,7 @@ where
                     adopt_generation_request(&mut tool_context, id, text, &payload["meta"]);
                     requested_tool_call_offset = recorded_tool_calls.len();
                 }
+                message["can_change_task"] = Value::Bool(can_change_task);
                 remember_context_images(&mut tool_context, &message);
                 links.record_tool_result(&ToolResult {status:"ok".into(), data:Some(message.clone()), ..ToolResult::default()});
                 agent.transcript.push(SessionMessage::InjectedUser { rendered:message.to_string() });
@@ -751,9 +808,11 @@ where
             for injected in incoming {
                 let params = injected.params;
                 if let Ok(meta) = serde_json::from_value::<openplotva_core::ChatMessageMeta>(params.meta.clone()) {
-                    extend_context_images(&mut tool_context, params.message_id, meta.attachments);
+                    tool_context.remember_media(params.message_id, &meta.attachments);
                 }
-                if params.message_id > previously_observed_message_id && params.message_id >= tool_context.message_id && params.user_id == active_params.user_id
+                let can_change_task = params.user_id == active_params.user_id
+                    && !album_continuation(&tool_context, &params.message_text, &params.meta);
+                if params.message_id > previously_observed_message_id && params.message_id >= tool_context.message_id && can_change_task
                     && replaces_pending_generation_request(
                         pending_generation_tool(&tool_context, &recorded_tool_calls, requested_tool_call_offset).is_some(),
                         params.meta["requested_tool"].as_str().unwrap_or_default(),
@@ -773,7 +832,7 @@ where
                         "name": params.user_full_name,
                         "text": params.message_text,
                         "meta": params.meta,
-                        "can_change_task": params.user_id == active_params.user_id,
+                        "can_change_task": can_change_task,
                     })
                     .to_string(),
                 });
@@ -1402,6 +1461,9 @@ where
             });
         }
 
+        if step.tool_calls.iter().any(|call| matches!(call.step.step.as_str(), STEP_DRAW_IMAGE | STEP_MAKE_MOVIE | STEP_MAKE_VIDEO)) {
+            refresh_generation_album(&mut tool_context, active_params, materializer, agent.observed_message_id).await;
+        }
         // Only explicit send_message calls publish text during tool execution.
         agent.transcript.push(SessionMessage::Assistant {
             text: String::new(),
@@ -1777,46 +1839,31 @@ fn undescribed_picture_reads(
                 .map(|image| image.file_unique_id.as_str()),
         )
         .collect::<BTreeSet<_>>();
-    crate::dialog_tools::selected_image_attachments(context, &step.file_ids)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|image| image.file_unique_id)
-        .filter(|id| !id.is_empty() && !described.contains(id.as_str()))
-        .map(|file_id| ChatStepToolCall {
-            id: String::new(),
-            step: ToolStep {
-                step: STEP_UNDERSTAND_MEDIA.to_owned(),
-                file_id,
-                ..ToolStep::default()
-            },
-            salvaged: false,
-        })
-        .collect()
-}
-
-fn extend_context_images(
-    context: &mut ToolContext,
-    message_id: i32,
-    attachments: Vec<openplotva_core::ChatAttachment>,
-) {
-    context
-        .image_reference_ids
-        .extend(openplotva_dialog::media_reference_ids(
-            message_id,
-            &attachments,
-        ));
-    for attachment in attachments.into_iter().filter(|a| a.kind == "image") {
-        if attachment.file_unique_id.is_empty() {
-            continue;
-        }
-        if !context
-            .image_attachments
-            .iter()
-            .any(|existing| existing.file_unique_id == attachment.file_unique_id)
-        {
-            context.image_attachments.push(attachment);
-        }
-    }
+    let limit = if matches!(step.step.as_str(), STEP_MAKE_MOVIE | STEP_MAKE_VIDEO) {
+        openplotva_media::video::MAX_VIDEO_REFERENCES
+    } else {
+        openplotva_core::MAX_IMAGE_EDIT_SOURCE_IMAGES
+    };
+    crate::dialog_tools::selected_image_attachments(
+        context,
+        &step.file_ids,
+        &step.album_selection,
+        limit,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .map(|image| image.file_unique_id)
+    .filter(|id| !id.is_empty() && !described.contains(id.as_str()))
+    .map(|file_id| ChatStepToolCall {
+        id: String::new(),
+        step: ToolStep {
+            step: STEP_UNDERSTAND_MEDIA.to_owned(),
+            file_id,
+            ..ToolStep::default()
+        },
+        salvaged: false,
+    })
+    .collect()
 }
 
 fn remember_context_images(context: &mut ToolContext, data: &Value) {
@@ -1824,7 +1871,7 @@ fn remember_context_images(context: &mut ToolContext, data: &Value) {
         && let Ok(entry) =
             openplotva_history::decode_summary_message_entry_payload(message.to_string().as_bytes())
     {
-        extend_context_images(context, entry.message_id, entry.meta.attachments);
+        context.remember_media(entry.message_id, &entry.meta.attachments);
     }
     for key in ["messages", "nearby"] {
         if let Some(messages) = data.get(key).and_then(Value::as_array) {

@@ -278,6 +278,9 @@ pub struct DrawRequest {
     /// Stable image IDs selected from the current dialog context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_ids: Vec<String>,
+    /// The user's words that restrict the attached album to specific pictures.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album_selection: String,
     /// Negative prompt.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub negative_prompt: String,
@@ -340,6 +343,9 @@ pub struct VideoRequest {
     /// Pictures a video with sound starts from (and ends on, with two).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_ids: Vec<String>,
+    /// The user's words that restrict the attached album to specific pictures.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album_selection: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -600,6 +606,7 @@ const INLINE_TOOL_ARG_KEYS: &[&str] = &[
     "orientation",
     "file_id",
     "file_ids",
+    "album_selection",
     "query",
     "url",
     "video",
@@ -687,7 +694,14 @@ pub struct ToolSpec {
     pub args: &'static [ToolArgSpec],
 }
 
+const ALBUM_SELECTION_ARG: ToolArgSpec = ToolArgSpec {
+    name: "album_selection",
+    required: false,
+    description: "Use the whole attached album by default. Omit file_ids and album_selection when the user wants both pictures or all pictures. If the user selects a subset, copy the exact phrase here, such as 'только второе фото'. Put the selected pictures in file_ids.",
+};
+
 const DRAW_IMAGE_ARGS: &[ToolArgSpec] = &[
+    ALBUM_SELECTION_ARG,
     ToolArgSpec {
         name: "gift",
         required: false,
@@ -744,6 +758,7 @@ const GENERATE_SONG_ARGS: &[ToolArgSpec] = &[
 /// `make_video` and `make_movie` share their arguments: the bot, not the tool name, decides
 /// between a video with sound and a silent clip.
 const MAKE_VIDEO_ARGS: &[ToolArgSpec] = &[
+    ALBUM_SELECTION_ARG,
     ToolArgSpec {
         name: "prompt",
         required: true,
@@ -2828,6 +2843,9 @@ pub struct ToolStep {
     /// Image references to edit together.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_ids: Vec<String>,
+    /// The user's words that restrict the attached album to specific pictures.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album_selection: String,
     /// Web search query.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub query: String,
@@ -5354,6 +5372,9 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
     if let Some(value) = lookup("file_ids") {
         step.file_ids = reference_list(&value);
     }
+    if let Some(value) = lookup("album_selection") {
+        step.album_selection = value;
+    }
     if let Some(value) = lookup("query") {
         step.query = value;
     }
@@ -5423,6 +5444,20 @@ fn populate_tool_args(mut lookup: impl FnMut(&str) -> Option<String>, step: &mut
 fn extract_inline_tool_arg(args: &str, key: &str) -> Option<String> {
     let value_start = inline_tool_arg_value_start(args, key)?;
     let value = args[value_start..].trim();
+    // A Gemma delimiter opens an array item here. The scalar scanner would
+    // treat it as the end of the argument and return just the opening bracket.
+    if matches!(key, "file_ids" | "send_files" | "message_ids")
+        && value
+            .strip_prefix('[')
+            .is_some_and(|items| items.trim_start().starts_with(GEMMA_STRING_DELIMITER))
+        && let Some(array @ Value::Array(_)) = (GemmaValueParser {
+            input: value,
+            offset: 0,
+        })
+        .value()
+    {
+        return Some(array.to_string());
+    }
     if let Some(rest) = value.strip_prefix(GEMMA_STRING_DELIMITER) {
         let end = inline_arg_end(rest, true);
         let text = rest[..end].trim();
@@ -5598,6 +5633,7 @@ fn normalize_and_validate_step(mut step: ToolStep) -> Result<ToolStep, ToolParse
     step.quality = sanitize_tool_text(&step.quality);
     step.orientation = sanitize_tool_text(&step.orientation);
     step.file_id = sanitize_tool_text(&step.file_id);
+    step.album_selection = sanitize_tool_text(&step.album_selection);
     step.file_ids = step
         .file_ids
         .iter()
@@ -5731,6 +5767,22 @@ fn is_zero_i32(value: &i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemma_album_calls_preserve_the_array_and_following_arguments() {
+        for tool in [STEP_MAKE_MOVIE, STEP_DRAW_IMAGE] {
+            let raw = format!(
+                r#"{tool}{{caption:<|"|>Together<|"|>,file_ids:[<|"|>message_11_image_1<|"|>,<|"|>message_12_image_1<|"|>],prompt:<|"|>Two runners, side by side.<|"|>}}"#
+            );
+            let parsed = parse_assistant_content(&raw).expect("Gemma call");
+            let [step] = parsed.tool_steps.as_slice() else {
+                panic!("expected exactly one call");
+            };
+            assert_eq!(step.file_ids, ["message_11_image_1", "message_12_image_1"]);
+            assert_eq!(step.prompt, "Two runners, side by side.");
+            assert!(parsed.text.is_empty());
+        }
+    }
 
     #[test]
     fn gemma_native_tool_calls_written_as_text_become_tool_steps() {

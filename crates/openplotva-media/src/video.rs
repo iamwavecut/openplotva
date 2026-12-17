@@ -11,6 +11,7 @@ pub const VIDEO_OPTIMIZER_PROMPT_NAME: &str = "video/optimizer";
 pub const MOVIE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_optimizer";
 /// MiniMax-H3 reference prompt for a video with sound that shows pictured subjects in a new scene.
 pub const MOVIE_REFERENCE_OPTIMIZER_PROMPT_NAME: &str = "video/movie_reference_optimizer";
+pub const MAX_VIDEO_REFERENCES: usize = 3;
 pub const VIDEO_OPTIMIZER_TOOL_NAME: &str = "optimize_video_prompt";
 
 /// Frame of a video with sound. FastFrames renders landscape only.
@@ -69,6 +70,22 @@ impl VideoPromptTarget {
     pub fn uses_references(&self) -> bool {
         self.sound && !self.pictures.is_empty() && self.picture_role == VideoPictureRole::References
     }
+
+    /// Several pictures may describe one subject. Each source needs its own picture link.
+    pub fn decode_prompt(&self, content: &str) -> Result<VideoOptimize, VideoOptimizeError> {
+        let result = decode_video_optimize_payload(content)?;
+        if self.uses_references()
+            && self.pictures.len() > 1
+            && result.nsfw_result != NsfwResult::Forbidden
+        {
+            for index in 1..=self.pictures.len().min(MAX_VIDEO_REFERENCES) {
+                if !result.prompt.contains(&format!("<Picture {index}>")) {
+                    return Err(VideoOptimizeError::MissingPicture(index));
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// One optimized clip prompt with the safety verdict for the request.
@@ -87,6 +104,8 @@ pub enum VideoOptimizeError {
     Json(#[from] serde_json::Error),
     #[error("video optimizer returned an empty prompt")]
     EmptyPrompt,
+    #[error("video optimizer omitted <Picture {0}>")]
+    MissingPicture(usize),
 }
 
 #[derive(Deserialize)]
@@ -181,7 +200,7 @@ fn picture_lines(pictures: &[String]) -> Vec<String> {
 fn reference_lines(pictures: &[String]) -> Vec<String> {
     pictures
         .iter()
-        .take(3)
+        .take(MAX_VIDEO_REFERENCES)
         .enumerate()
         .map(|(index, description)| {
             format!(
@@ -198,7 +217,7 @@ fn reference_lines(pictures: &[String]) -> Vec<String> {
 pub fn video_optimizer_schema(target: &VideoPromptTarget) -> Value {
     if target.sound {
         let prompt = if target.uses_references() {
-            "the six MiniMax-H3 reference sections, 280-450 words in total"
+            "the six MiniMax-H3 reference sections, 280-450 words in total. Link every supplied picture in subject_definitions with its exact <Picture N> tag."
         } else {
             "the three MiniMax-H3 fields, 120-220 words in total"
         };

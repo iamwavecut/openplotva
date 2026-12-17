@@ -76,6 +76,7 @@ pub async fn dispatch_dialog_tool(
                     prompt: step.prompt.clone(),
                     caption: step.caption.clone(),
                     file_ids: step.file_ids.clone(),
+                    album_selection: step.album_selection.clone(),
                     negative_prompt: step.negative_prompt.clone(),
                     aspect_ratio: step.aspect_ratio.clone(),
                     seed: step.seed.clone(),
@@ -132,6 +133,7 @@ pub async fn dispatch_dialog_tool(
                 quality: step.quality.trim().to_lowercase(),
                 orientation: step.orientation.trim().to_lowercase(),
                 file_ids: step.file_ids.clone(),
+                album_selection: step.album_selection.clone(),
             };
             if movie {
                 toolbox.make_movie(request).await

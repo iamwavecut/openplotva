@@ -16,7 +16,7 @@ use crate::{DialogInput, DialogTraceArtifacts, ToolContext, ToolStep};
 /// Tool execution context of one dialog turn.
 #[must_use]
 pub fn dialog_tool_context(input: &DialogInput) -> ToolContext {
-    ToolContext {
+    let mut context = ToolContext {
         invocation_id: None,
         chat_id: input.context.chat_id,
         thread_id: input.context.thread_id,
@@ -29,22 +29,45 @@ pub fn dialog_tool_context(input: &DialogInput) -> ToolContext {
             input.message.original_text.clone()
         },
         message_meta: input.message.meta.clone(),
-        image_attachments: dialog_image_attachments(input),
-        image_reference_ids: dialog_image_reference_ids(input),
-    }
-}
-
-fn dialog_image_reference_ids(input: &DialogInput) -> std::collections::BTreeMap<String, String> {
-    let mut references = std::collections::BTreeMap::new();
-    for (message_id, meta) in input
+        ..ToolContext::default()
+    };
+    let mut messages = input
         .history
         .iter()
         .map(|message| (message.message_id, &message.meta))
         .chain(std::iter::once((input.message.id, &input.message.meta)))
-    {
-        references.extend(media_reference_ids(message_id, &meta.attachments));
+        .collect::<Vec<_>>();
+    messages.sort_by_key(|(id, _)| *id);
+    for (id, meta) in messages {
+        context.remember_media(id, &meta.attachments);
     }
-    references
+    context
+}
+
+impl ToolContext {
+    /// A photo can reappear in another album, even in a different position.
+    /// Keep each album's order while refreshing its Telegram file handles.
+    pub fn remember_media(
+        &mut self,
+        message_id: i32,
+        attachments: &[openplotva_core::ChatAttachment],
+    ) {
+        self.image_reference_ids
+            .extend(media_reference_ids(message_id, attachments));
+        for attachment in attachments {
+            if attachment.kind.trim() != "image" || attachment.file_unique_id.trim().is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.image_attachments.iter_mut().find(|image| {
+                image.file_unique_id == attachment.file_unique_id
+                    && image.media_group_id == attachment.media_group_id
+            }) {
+                existing.clone_from(attachment);
+            } else {
+                self.image_attachments.push(attachment.clone());
+            }
+        }
+    }
 }
 
 /// Resolve message-scoped handles without changing existing visual indexes.
@@ -80,32 +103,6 @@ pub fn media_reference_ids(
         );
     }
     references
-}
-
-fn dialog_image_attachments(input: &DialogInput) -> Vec<openplotva_core::ChatAttachment> {
-    let mut images = Vec::<openplotva_core::ChatAttachment>::new();
-    let mut history = input.history.iter().collect::<Vec<_>>();
-    history.sort_by_key(|message| message.message_id);
-    for meta in history
-        .iter()
-        .map(|message| &message.meta)
-        .chain(std::iter::once(&input.message.meta))
-    {
-        for attachment in &meta.attachments {
-            if attachment.kind.trim() != "image" || attachment.file_unique_id.trim().is_empty() {
-                continue;
-            }
-            if let Some(index) = images
-                .iter()
-                .position(|image| image.file_unique_id == attachment.file_unique_id)
-            {
-                images[index] = attachment.clone();
-            } else {
-                images.push(attachment.clone());
-            }
-        }
-    }
-    images
 }
 
 /// One tool call as recorded in the session transcript. `arguments` is the

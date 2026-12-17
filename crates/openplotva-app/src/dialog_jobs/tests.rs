@@ -5633,6 +5633,93 @@ async fn generation_never_starts_beside_a_failed_media_read() -> Result<(), Box<
 }
 
 #[tokio::test]
+async fn album_sibling_is_read_without_replacing_the_caption_or_starting_a_second_job()
+-> Result<(), Box<dyn Error>> {
+    let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;
+    for during_call in [false, true] {
+        let queue = InMemoryTaskQueue::new();
+        let caption = "Нарисуй этих двоих на пляже";
+        let mut params = dialog_params(caption);
+        let photo = |id: &str, album: &str| openplotva_core::ChatAttachment {
+            kind: "image".into(),
+            source: "message".into(),
+            file_unique_id: id.into(),
+            media_group_id: album.into(),
+            ..Default::default()
+        };
+        params.meta = serde_json::json!({
+            "attachments": [photo("a", "current")],
+            "vision_description": "First person",
+        });
+        let mut older = HistoryMessage {
+            message_id: 50,
+            ..Default::default()
+        };
+        older.meta.attachments = vec![photo("b", "older")];
+        let materializer = MaterializerStub::with_history(vec![older]);
+        let observed = materializer.observed.clone();
+        let sibling = serde_json::json!({
+            "message_id": 101, "user_id": params.user_id,
+            "message": {"message_id": 101, "meta": {"attachments": [photo("b", "current")]}},
+        });
+        if !during_call {
+            observed.lock().expect("messages").push(sibling.clone());
+        }
+        queue.assign(DIALOG_AIFARM_QUEUE_NAME, new_dialog_job_at(params, now));
+        let draw = |id| {
+            Ok(step_tools(
+                "",
+                vec![(
+                    id,
+                    openplotva_dialog::ToolStep {
+                        step: "draw_image".into(),
+                        prompt: "Two runners on the beach".into(),
+                        caption: "На пляже".into(),
+                        file_ids: vec!["message_100_image_1".into()],
+                        ..Default::default()
+                    },
+                )],
+            ))
+        };
+        let provider = StepProviderStub::with_steps(vec![draw("first"), draw("informed")])
+            .with_on_call(Box::new(move |iteration| {
+                if during_call && iteration == 1 {
+                    observed.lock().expect("messages").push(sibling.clone());
+                }
+            }));
+        let toolbox = Arc::new(SessionToolboxStub::with_queued_draw("41"));
+        let wiring = session_wiring(toolbox.clone(), None);
+        let outcomes = crate::dialog_turn::DialogTurnObserver::new(
+            crate::dialog_turn::RuntimeTurnOutcomeBuffer::new(8),
+            None,
+        );
+        let report = process_dialog_job_once_in_queue_with_materializer_history_and_retry_at(
+            &queue,
+            &provider,
+            &EffectsStub::default(),
+            &materializer,
+            &NoopDialogToolCallHistoryStore,
+            session_options(now, &outcomes, &wiring),
+        )
+        .await;
+        assert!(report.completed, "{report:?}");
+        assert_eq!(*toolbox.understand_media_refs.lock().expect("reads"), ["b"]);
+        let requests = toolbox.draw_requests.lock().expect("draws");
+        let [draw] = requests.as_slice() else {
+            panic!("expected exactly one draw")
+        };
+        assert_eq!(draw.context.message_id, 100);
+        assert_eq!(draw.context.message_text, caption);
+        assert_eq!(
+            draw.context.message_meta.attachments,
+            [photo("a", "current")]
+        );
+        assert_eq!(draw.context.image_reference_ids["message_101_image_1"], "b");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_undescribed_history_picture_is_read_before_it_is_edited() -> Result<(), Box<dyn Error>>
 {
     let now = OffsetDateTime::from_unix_timestamp(1_779_193_800)?;

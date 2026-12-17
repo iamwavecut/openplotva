@@ -21,7 +21,7 @@ use openplotva_dialog::{
     verbatim_draw_caption, verbatim_video_caption,
 };
 use openplotva_history::{StoredSummary, SummaryContent};
-use openplotva_media::video::VideoOrientation;
+use openplotva_media::video::{MAX_VIDEO_REFERENCES, VideoOrientation};
 use openplotva_taskman::{
     ADMIN_COMMAND_PRIORITY, DEFAULT_PRIORITY, HIGHEST_PRIORITY, IMAGE_REGULAR_QUEUE_NAME,
     IMAGE_VIP_PRIORITY, IMAGE_VIP_QUEUE_NAME, ImageEditJobParams, ImageGenJobParams,
@@ -1126,7 +1126,7 @@ fn video_picture_roles(
         pictures.truncate(2);
         (pictures, Vec::new())
     } else {
-        pictures.truncate(MAX_VIDEO_PICTURES);
+        pictures.truncate(MAX_VIDEO_REFERENCES);
         (Vec::new(), pictures)
     }
 }
@@ -3433,8 +3433,13 @@ fn fallback_notice_failed(error: &dyn fmt::Display) -> Box<ToolResult> {
 
 fn draw_image_attachments(req: &DrawRequest) -> Result<Vec<ChatAttachment>, ToolError> {
     const CODE: &str = "draw_image_source_invalid";
-    let images = selected_image_attachments(&req.context, &req.file_ids)
-        .map_err(|id| tool_errors::picture_not_found(CODE, &req.context, id))?;
+    let images = selected_image_attachments(
+        &req.context,
+        &req.file_ids,
+        &req.album_selection,
+        MAX_IMAGE_EDIT_SOURCE_IMAGES,
+    )
+    .map_err(|id| tool_errors::picture_not_found(CODE, &req.context, id))?;
     let pictures = images
         .iter()
         .filter(|image| image.kind.trim() == "image")
@@ -3468,30 +3473,34 @@ fn video_picture_attachments(
     tool: &str,
 ) -> Result<Vec<ChatAttachment>, ToolError> {
     let code = || format!("{tool}_frames_invalid");
-    let mut pictures: Vec<ChatAttachment> = selected_image_attachments(&req.context, &req.file_ids)
-        .map_err(|id| tool_errors::picture_not_found(code(), &req.context, id))?
-        .into_iter()
-        .filter(|image| image.kind.trim() == "image")
-        .collect();
-    if pictures.len() > MAX_VIDEO_PICTURES && !req.file_ids.is_empty() {
+    let mut pictures: Vec<ChatAttachment> = selected_image_attachments(
+        &req.context,
+        &req.file_ids,
+        &req.album_selection,
+        MAX_VIDEO_REFERENCES,
+    )
+    .map_err(|id| tool_errors::picture_not_found(code(), &req.context, id))?
+    .into_iter()
+    .filter(|image| image.kind.trim() == "image")
+    .collect();
+    if pictures.len() > MAX_VIDEO_REFERENCES && !req.file_ids.is_empty() {
         return Err(too_many_pictures(
             code(),
             pictures.len(),
-            MAX_VIDEO_PICTURES,
+            MAX_VIDEO_REFERENCES,
         ));
     }
-    pictures.truncate(MAX_VIDEO_PICTURES);
+    pictures.truncate(MAX_VIDEO_REFERENCES);
     Ok(pictures)
 }
-
-/// draw-api takes up to three references, or a first and a last frame.
-const MAX_VIDEO_PICTURES: usize = 3;
 
 /// Pictures named by `file_ids`, or else the current message's pictures with their media group.
 /// The error is the first reference that names no picture of this dialog.
 pub(crate) fn selected_image_attachments<'a>(
     context: &openplotva_dialog::ToolContext,
     file_ids: &'a [String],
+    album_selection: &str,
+    limit: usize,
 ) -> Result<Vec<ChatAttachment>, &'a str> {
     let available = &context.image_attachments;
     if !file_ids.is_empty() {
@@ -3522,32 +3531,68 @@ pub(crate) fn selected_image_attachments<'a>(
                 selected.push(image.clone());
             }
         }
+        // A model often names just the captioned photo of an album. Preserve a
+        // deliberate subset, explicit ordering, and references to other messages.
+        let selection = album_selection.trim();
+        if !selection.is_empty() && context.message_text.contains(selection) {
+            return Ok(selected);
+        }
+        for current in &context.message_meta.attachments {
+            if current.kind != "image"
+                || current.source == "quoted"
+                || current.media_group_id.is_empty()
+            {
+                continue;
+            }
+            let album = album_pictures(context, &current.media_group_id);
+            if album.len() > selected.len()
+                && album.len() <= limit
+                && selected.iter().all(|chosen| {
+                    album
+                        .iter()
+                        .any(|photo| photo.file_unique_id == chosen.file_unique_id)
+                })
+            {
+                return Ok(album);
+            }
+        }
         return Ok(selected);
     }
 
-    let current = &context.message_meta.attachments;
-    let mut selected = Vec::<ChatAttachment>::new();
-    for image in current {
+    let mut selected = Vec::new();
+    for image in &context.message_meta.attachments {
         if image.kind.trim() == "image" && !image.media_group_id.trim().is_empty() {
-            for sibling in available {
-                if sibling.media_group_id == image.media_group_id
-                    && sibling.kind.trim() == "image"
-                    && !selected
-                        .iter()
-                        .any(|item| item.file_unique_id == sibling.file_unique_id)
-                {
-                    selected.push(sibling.clone());
-                }
+            for sibling in album_pictures(context, &image.media_group_id) {
+                push_picture(&mut selected, &sibling);
             }
-        }
-        if !selected.iter().any(|item| {
-            item == image
-                || (!image.file_unique_id.is_empty() && item.file_unique_id == image.file_unique_id)
-        }) {
-            selected.push(image.clone());
+        } else {
+            push_picture(&mut selected, image);
         }
     }
     Ok(selected)
+}
+
+fn album_pictures(context: &openplotva_dialog::ToolContext, group: &str) -> Vec<ChatAttachment> {
+    let mut album = Vec::new();
+    for image in context
+        .image_attachments
+        .iter()
+        .chain(&context.message_meta.attachments)
+    {
+        if image.media_group_id == group && image.kind.trim() == "image" {
+            push_picture(&mut album, image);
+        }
+    }
+    album
+}
+
+fn push_picture(pictures: &mut Vec<ChatAttachment>, image: &ChatAttachment) {
+    if !pictures.iter().any(|item| {
+        item == image
+            || (!image.file_unique_id.is_empty() && item.file_unique_id == image.file_unique_id)
+    }) {
+        pictures.push(image.clone());
+    }
 }
 
 fn dialog_draw_image_tool_result(result: &DrawImageScheduleResult) -> ToolResult {
@@ -5411,6 +5456,7 @@ mod tests {
             prompt: "  neon castle  ".to_owned(),
             caption: "Объединённые картинки".to_owned(),
             file_ids: Vec::new(),
+            album_selection: String::new(),
             negative_prompt: "  blur  ".to_owned(),
             aspect_ratio: " 16:9 ".to_owned(),
             seed: " 42 ".to_owned(),
@@ -6437,6 +6483,7 @@ mod tests {
             quality: quality.to_owned(),
             orientation: orientation.to_owned(),
             file_ids: Vec::new(),
+            album_selection: String::new(),
         };
         toolbox.make_video(request("high", "portrait")).await?;
         toolbox.make_movie(request("", "square")).await?;
@@ -6463,6 +6510,125 @@ mod tests {
             file_unique_id: id.to_owned(),
             ..ChatAttachment::default()
         }
+    }
+
+    #[tokio::test]
+    async fn album_video_and_drawing_keep_the_current_photos_in_message_order()
+    -> Result<(), ToolboxError> {
+        let album = |id: &str, group: &str| ChatAttachment {
+            media_group_id: group.into(),
+            ..picture(id, "message")
+        };
+        let mut input = openplotva_dialog::DialogInput::default();
+        input.context.chat_id = -100;
+        input.user.id = 42;
+        input.message.id = 20;
+        input.message.text = "Сделай видео с этими двумя".into();
+        input.message.meta.attachments = vec![album("a", "current")];
+        for (message_id, id, group) in [
+            (12, "b", "old"),
+            (13, "a", "old"),
+            (21, "b", "current"),
+            (22, "other", "different"),
+        ] {
+            let mut message = openplotva_dialog::HistoryMessage {
+                message_id,
+                ..Default::default()
+            };
+            message.meta.attachments = vec![album(id, group)];
+            input.history.push(message);
+        }
+        let context = openplotva_dialog::dialog_tool_context(&input);
+        let queue = Arc::new(InMemoryTaskQueue::new());
+        let scheduler = TaskmanDialogToolAdapter::new(queue.clone())
+            .with_draw_image_vip_status(Arc::new(DrawImageVipStatusStub::new(true)));
+        let toolbox = toolbox(None).with_video_scheduler(Arc::new(scheduler));
+        let file_ids = vec!["message_20_image_1".to_owned()];
+        let step = openplotva_dialog::ToolStep {
+            step: "make_movie".into(),
+            prompt: "Two runners".into(),
+            caption: "Runners".into(),
+            file_ids: file_ids.clone(),
+            ..Default::default()
+        };
+        openplotva_dialog::dispatch_dialog_tool(&toolbox, &context, &step).await?;
+        let scheduled = scheduled_video_params(&queue);
+        assert_eq!(scheduled.message_id, 20);
+        assert_eq!(scheduled.request_text, input.message.text);
+        assert_eq!(
+            scheduled
+                .references
+                .iter()
+                .map(|r| r.file_unique_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        for ids in [vec![], file_ids, vec!["b".into()]] {
+            let selected = draw_image_attachments(&DrawRequest {
+                context: context.clone(),
+                file_ids: ids,
+                ..Default::default()
+            })
+            .expect("album");
+            assert_eq!(selected, [album("a", "current"), album("b", "current")]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn album_subset_requires_the_users_own_words_and_never_adds_history()
+    -> Result<(), ToolboxError> {
+        let photo = |id: &str| ChatAttachment {
+            media_group_id: "current".into(),
+            ..picture(id, "message")
+        };
+        let mut context = context();
+        context.message_text = "Оживи только второе фото".into();
+        context.message_meta.attachments = vec![photo("a")];
+        context.remember_media(20, &[photo("a")]);
+        context.remember_media(21, &[photo("b")]);
+        context.remember_media(10, &[picture("other", "history")]);
+        let scheduler = Arc::new(VideoSchedulerRecorder::default());
+        let toolbox = toolbox(None).with_video_scheduler(scheduler.clone());
+        for (selection, ids) in [
+            ("только второе фото", vec!["message_21_image_1"]),
+            ("только первое фото", vec!["message_20_image_1"]),
+            ("", vec!["message_21_image_1", "message_20_image_1"]),
+            ("", vec!["message_10_image_1"]),
+            ("", vec!["message_10_image_1", "message_20_image_1"]),
+        ] {
+            let step = openplotva_dialog::ToolStep {
+                step: "make_movie".into(),
+                prompt: "Animate".into(),
+                caption: "Scene".into(),
+                file_ids: ids.into_iter().map(String::from).collect(),
+                album_selection: selection.into(),
+                ..Default::default()
+            };
+            openplotva_dialog::dispatch_dialog_tool(&toolbox, &context, &step).await?;
+        }
+        let recorded = scheduler.0.lock().expect("videos");
+        let actual: Vec<Vec<_>> = recorded
+            .iter()
+            .map(|request| {
+                request
+                    .pictures
+                    .iter()
+                    .map(|photo| photo.file_unique_id.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                vec!["b"],
+                vec!["a", "b"],
+                vec!["b", "a"],
+                vec!["other"],
+                vec!["other", "a"]
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -7238,6 +7404,7 @@ mod tests {
                 prompt: " neon\u{200f}\tcastle ".to_owned(),
                 caption: "Неоновый замок".to_owned(),
                 file_ids: Vec::new(),
+                album_selection: String::new(),
                 negative_prompt: " blur ".to_owned(),
                 aspect_ratio: " 16:9 ".to_owned(),
                 seed: " 42 ".to_owned(),
