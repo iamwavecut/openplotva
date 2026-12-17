@@ -133,6 +133,7 @@ impl Default for DialogBotIdentity {
 #[derive(Clone, Debug)]
 pub struct PostgresDialogInputMaterializer {
     settings: PostgresChatSettingsStore,
+    persona_projector: Option<Arc<crate::persona_voice::PersonaProjector>>,
     identity: PostgresVirtualMessageStore,
     history: PostgresHistoryStore,
     members: PostgresChatMemberStore,
@@ -161,6 +162,7 @@ impl PostgresDialogInputMaterializer {
         let members = PostgresChatMemberStore::new(history.pool().clone());
         Self {
             settings,
+            persona_projector: None,
             identity,
             history,
             members,
@@ -176,6 +178,14 @@ impl PostgresDialogInputMaterializer {
             vision: None,
             bot,
         }
+    }
+
+    pub(crate) fn with_persona_projector(
+        mut self,
+        projector: Arc<crate::persona_voice::PersonaProjector>,
+    ) -> Self {
+        self.persona_projector = Some(projector);
+        self
     }
 
     /// Recall memory from `memory` and record recalled cards in `usage`, the
@@ -437,10 +447,6 @@ impl PostgresDialogInputMaterializer {
             .await?;
         let user = self.load_user(params.user_id).await;
         let history = self.load_history(params, trigger_at, now).await?;
-        let ((reference_context, captured_memories), shield_context) = tokio::join!(
-            self.load_reference_context(params),
-            self.load_shield_context(params, &history),
-        );
         let mut input = dialog_input_from_materialized_context(
             params,
             now,
@@ -449,6 +455,17 @@ impl PostgresDialogInputMaterializer {
             chat,
             user,
             history,
+        );
+        let ((reference_context, captured_memories), shield_context, ()) = tokio::join!(
+            self.load_reference_context(params),
+            self.load_shield_context(params, &input.history),
+            async {
+                if let Some(projector) = &self.persona_projector {
+                    projector
+                        .apply(params.chat_id, &mut input.persona.custom_persona)
+                        .await;
+                }
+            }
         );
         input.reference_context = reference_context;
         input.shield_context = shield_context;

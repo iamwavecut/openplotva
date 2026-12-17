@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 openplotva-core = { path = "../openplotva-core" }
+regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting", "serde"] }

@@ -186,6 +186,7 @@ pub struct RoutedNoticeRewriter {
     config: Arc<AppConfig>,
     settings: PostgresChatSettingsStore,
     bot_name: String,
+    persona_projector: Option<Arc<crate::persona_voice::PersonaProjector>>,
 }
 
 impl std::fmt::Debug for RoutedNoticeRewriter {
@@ -208,7 +209,16 @@ impl RoutedNoticeRewriter {
             config: Arc::new(config.clone()),
             settings,
             bot_name: bot_name.into(),
+            persona_projector: None,
         }
+    }
+
+    pub(crate) fn with_persona_projector(
+        mut self,
+        projector: Arc<crate::persona_voice::PersonaProjector>,
+    ) -> Self {
+        self.persona_projector = Some(projector);
+        self
     }
 
     async fn written_text(
@@ -225,12 +235,15 @@ impl RoutedNoticeRewriter {
                 None
             }
         };
-        let persona = crate::dialog_jobs::dialog_persona(
+        let mut persona = crate::dialog_jobs::dialog_persona(
             chat_id,
             OffsetDateTime::now_utc(),
             settings.as_ref(),
             &self.bot_name,
         );
+        if let Some(projector) = &self.persona_projector {
+            projector.apply(chat_id, &mut persona.custom_persona).await;
+        }
         let request = notice_rewrite_request(&persona, request_text, notice)?;
         let result = self
             .walker
