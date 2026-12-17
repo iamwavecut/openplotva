@@ -2132,6 +2132,7 @@ name = "openplotva-dialog"
 version = "0.1.0"
 dependencies = [
  "openplotva-core",
+ "regex",
  "serde",
  "serde_json",
  "time",

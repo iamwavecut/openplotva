@@ -57,6 +57,7 @@ pub mod notice_rewrite;
 pub mod openrouter_free_pool;
 pub mod payments;
 pub mod permissions;
+mod persona_voice;
 mod provider_transport;
 pub mod python_sandbox;
 pub mod rate_limits;
@@ -3693,13 +3694,20 @@ async fn start_runtime_workers(
                     ),
                 ),
             ));
-    let notice_rewriter: Arc<dyn notice_rewrite::NoticeRewriter> =
-        Arc::new(notice_rewrite::RoutedNoticeRewriter::new(
+    let persona_projector = Arc::new(persona_voice::PersonaProjector::new(
+        attempt_walker.clone(),
+        config,
+        &prompt_store,
+    )?);
+    let notice_rewriter: Arc<dyn notice_rewrite::NoticeRewriter> = Arc::new(
+        notice_rewrite::RoutedNoticeRewriter::new(
             attempt_walker.clone(),
             config,
             PostgresChatSettingsStore::new(service_clients.postgres.clone()),
             bot_identity.first_name.clone(),
-        ));
+        )
+        .with_persona_projector(Arc::clone(&persona_projector)),
+    );
     let dialog_tool_adapter = Arc::new(
         dialog_tool_adapter
             .with_generation_reactions(Arc::clone(&generation_reactions))
@@ -4241,7 +4249,8 @@ async fn start_runtime_workers(
             store.clone(),
             history_store.clone(),
             dialog_jobs::DialogBotIdentity::new(bot_identity.id, bot_identity.first_name.clone()),
-        );
+        )
+        .with_persona_projector(persona_projector);
         if dialog_memory_context_enabled(config) {
             dialog_materializer = dialog_materializer
                 .with_memory_store(memory_store.clone(), memory_card_usage.clone());

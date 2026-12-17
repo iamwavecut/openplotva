@@ -9178,6 +9178,9 @@ mod tests {
         let custom = packet(&input);
         assert!(custom.contains("короткой вводной отбивки\">"));
         assert!(!custom.contains("недавних реплик:"));
+        assert!(
+            custom.contains("</last_message>\n\nФормат ответа в чате обязателен при любой роли.")
+        );
     }
 
     #[test]
@@ -9586,6 +9589,8 @@ mod tests {
         assert!(prompt.contains("не больше одной черты"));
         assert!(prompt.contains("custom_persona"));
         assert!(prompt.contains("daily_persona_accent"));
+        assert!(prompt.contains("Пиши от первого лица во всех сообщениях чата"));
+        assert!(prompt.contains("В дословных цитатах и коде точно воспроизводи все знаки."));
         Ok(())
     }
 

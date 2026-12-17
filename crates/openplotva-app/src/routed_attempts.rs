@@ -95,6 +95,11 @@ impl RoutedAttemptWalker {
         self
     }
 
+    /// Identify the current model configuration without retaining an obsolete table.
+    pub(crate) fn routing_snapshot(&self) -> std::sync::Weak<openplotva_llm::router::RoutingTable> {
+        Arc::downgrade(&self.handle.load())
+    }
+
     /// Config of the workflow's heaviest global primary, for callers that shape
     /// the request to the model before the walk starts.
     #[must_use]
