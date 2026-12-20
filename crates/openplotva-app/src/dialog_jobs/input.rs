@@ -5,7 +5,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use futures_util::{StreamExt as _, stream};
@@ -16,7 +16,7 @@ use openplotva_core::{
 };
 use openplotva_dialog::{
     CapturedMemory, DEFAULT_CONTEXT_HISTORY_LIMIT, DialogContext, DialogInput, DialogMessage,
-    DialogUser, HistoryMessage, MESSAGE_KIND_TEXT, MESSAGE_KIND_TOOL_REQUEST,
+    DialogUser, HistoryMessage, HistoryWindows, MESSAGE_KIND_TEXT, MESSAGE_KIND_TOOL_REQUEST,
     MESSAGE_KIND_TOOL_RESPONSE, MultimodalImage, Persona, PersonaSnapshot, REPLY_CHAIN_MEDIA_DEPTH,
     REPLY_CHAIN_NEAR_DEPTH, ROLE_MODEL, ROLE_TOOL, ROLE_USER, SettingKv, TurnContextArtifact,
     daily_persona_for_unix_timestamp, filter_dialog_tool_calls_for_history,
@@ -136,6 +136,7 @@ pub struct PostgresDialogInputMaterializer {
     persona_projector: Option<Arc<crate::persona_voice::PersonaProjector>>,
     identity: PostgresVirtualMessageStore,
     history: PostgresHistoryStore,
+    history_windows: Arc<Mutex<HistoryWindows>>,
     members: PostgresChatMemberStore,
     memory: Option<PostgresMemoryStore>,
     memory_usage: Option<crate::memory_card_usage::MemoryCardUsageJournal>,
@@ -165,6 +166,7 @@ impl PostgresDialogInputMaterializer {
             persona_projector: None,
             identity,
             history,
+            history_windows: Arc::default(),
             members,
             memory: None,
             memory_usage: None,
@@ -476,6 +478,10 @@ impl PostgresDialogInputMaterializer {
             input = vision.materialize_dialog_vision_input(input, now).await;
         }
         materialize_reply_media(&mut input, self.asr.as_deref(), self.vision.as_deref(), now).await;
+        self.history_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .select(&mut input);
         input.context_capture = Some(turn_context_artifact(&input, &settings, captured_memories));
         Ok(input)
     }
@@ -1086,7 +1092,7 @@ fn turn_context_artifact(
         .min(i32::MAX as usize) as i32;
     let selected_history = select_llm_history_messages_for_context(
         &input.history,
-        DEFAULT_CONTEXT_HISTORY_LIMIT.saturating_sub(1),
+        input.llm_history_limit(DEFAULT_CONTEXT_HISTORY_LIMIT),
         input.message.id,
         input.context.thread_id.unwrap_or_default(),
     );

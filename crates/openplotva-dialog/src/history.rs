@@ -207,6 +207,9 @@ pub struct DialogInput {
     /// Selected history.
     #[serde(default, rename = "History", skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryMessage>,
+    /// Optional cap on visible history before the selector adds reply ancestors.
+    #[serde(skip)]
+    pub history_window: Option<usize>,
     /// Multimodal image inputs.
     #[serde(
         default,
@@ -291,6 +294,69 @@ pub struct DialogInput {
     /// onto the in-memory run record for the admin "Context X-ray".
     #[serde(skip)]
     pub context_capture: Option<TurnContextArtifact>,
+}
+
+/// Keep only message IDs. The storage tail is capped and Telegram IDs can have gaps.
+#[derive(Debug, Default)]
+pub struct HistoryWindows {
+    starts: HashMap<(i64, i32), (i32, i32)>,
+}
+
+impl HistoryWindows {
+    /// Freeze the window once per turn so tool calls and retries see the same prefix.
+    pub fn select(&mut self, input: &mut DialogInput) {
+        const LIMIT: usize = DEFAULT_CONTEXT_HISTORY_LIMIT - 1;
+        const STEP: usize = 8;
+        const MAX_WINDOWS: usize = 8192;
+        let thread = input.context.thread_id.unwrap_or_default();
+        let key = (input.context.chat_id, thread);
+        let id = input.message.id;
+        let trigger = input
+            .history
+            .iter()
+            .find(|m| m.message_id == id && normalize_history_message_kind(m) == MESSAGE_KIND_TEXT);
+        let mut seen = HashSet::new();
+        let ids = input
+            .history
+            .iter()
+            .filter(|m| {
+                normalize_history_message_kind(m) == MESSAGE_KIND_TEXT
+                    && history_eligible(m, id, (thread != 0).then_some(thread), trigger)
+                    && seen.insert(m.message_id)
+            })
+            .map(|m| m.message_id)
+            .collect::<Vec<_>>();
+        let previous = self.starts.get(&key).copied();
+        let count = previous
+            .and_then(|(_, start)| ids.iter().position(|&n| n == start))
+            .map_or(ids.len(), |index| index + 1);
+        let width = if count > LIMIT {
+            count - (count - LIMIT).div_ceil(STEP) * STEP
+        } else {
+            count
+        };
+        // Leave an empty topic uncapped so the selector still follows its reply chain.
+        input.history_window = (width < ids.len()).then_some(width);
+        if id == 0 || previous.is_some_and(|(last, _)| id < last) {
+            return;
+        }
+        if self.starts.len() >= MAX_WINDOWS
+            && previous.is_none()
+            && let Some(expired) = self.starts.keys().next().copied()
+        {
+            self.starts.remove(&expired);
+        }
+        self.starts
+            .insert(key, (id, ids[..width].last().copied().unwrap_or(id)));
+    }
+}
+
+impl DialogInput {
+    #[must_use]
+    pub fn llm_history_limit(&self, max_history: usize) -> usize {
+        let limit = max_history.saturating_sub(1);
+        self.history_window.map_or(limit, |width| width.min(limit))
+    }
 }
 
 /// Per-turn sampling chosen by the routing config of the model that serves it.
@@ -659,19 +725,26 @@ fn select_history_messages_filtered(
     selected
 }
 
+fn history_eligible(
+    turn: &HistoryMessage,
+    exclude_message_id: i32,
+    thread_filter: Option<i32>,
+    trigger: Option<&HistoryMessage>,
+) -> bool {
+    turn.message_id != 0
+        && turn.message_id != exclude_message_id
+        && thread_filter.is_none_or(|thread_id| turn.thread_id == thread_id)
+        && trigger.is_none_or(|trigger| !history_message_is_after(turn, trigger))
+        && history_message_has_context_content(turn)
+}
+
 fn history_selection_candidate(
     turn: &HistoryMessage,
     exclude_message_id: i32,
     thread_filter: Option<i32>,
     trigger: Option<&HistoryMessage>,
 ) -> Option<HistoryMessage> {
-    if turn.message_id == 0 || turn.message_id == exclude_message_id {
-        return None;
-    }
-    if thread_filter.is_some_and(|thread_id| turn.thread_id != thread_id) {
-        return None;
-    }
-    if trigger.is_some_and(|trigger| history_message_is_after(turn, trigger)) {
+    if !history_eligible(turn, exclude_message_id, thread_filter, trigger) {
         return None;
     }
     let mut turn = turn.clone();
@@ -680,7 +753,7 @@ fn history_selection_candidate(
     if turn.original_text == turn.text {
         turn.original_text.clear();
     }
-    history_message_has_context_content(&turn).then_some(turn)
+    Some(turn)
 }
 
 fn history_message_is_after(message: &HistoryMessage, trigger: &HistoryMessage) -> bool {
@@ -963,6 +1036,86 @@ mod tests {
     }
 
     #[test]
+    fn history_windows_advance_in_blocks_with_capped_sparse_history() {
+        let mut windows = HistoryWindows::default();
+        for n in 1..=145 {
+            let mut input = DialogInput::default();
+            input.context.chat_id = 17;
+            input.context.thread_id = Some(3);
+            input.message.id = n * 19;
+            input.history = ((n - 99).max(1)..=n)
+                .rev()
+                .flat_map(|i| {
+                    [
+                        HistoryMessage {
+                            message_id: i * 19,
+                            thread_id: 3,
+                            text: format!("m{i}"),
+                            ..Default::default()
+                        },
+                        HistoryMessage {
+                            message_id: i * 19,
+                            thread_id: 3,
+                            kind: MESSAGE_KIND_TOOL_RESPONSE.to_owned(),
+                            ..Default::default()
+                        },
+                        HistoryMessage {
+                            message_id: i * 19 - 1,
+                            thread_id: 4,
+                            text: "other".into(),
+                            ..Default::default()
+                        },
+                    ]
+                })
+                .collect();
+            let start = 1 + ((n - 32).max(0) + 7) / 8 * 8;
+            for _ in 0..2 {
+                windows.select(&mut input);
+                let width = input.llm_history_limit(DEFAULT_CONTEXT_HISTORY_LIMIT);
+                assert_eq!(
+                    width.min((n - 1) as usize),
+                    (n - start) as usize,
+                    "turn {n}"
+                );
+                let messages = select_llm_history_messages_for_context(
+                    &input.history,
+                    width,
+                    input.message.id,
+                    3,
+                );
+                assert_eq!(messages.len(), (n - start) as usize * 2);
+                if n > 1 {
+                    assert_eq!(messages[0].message_id, start * 19);
+                    assert_eq!(messages.last().expect("latest").message_id, (n - 1) * 19);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn history_windows_keep_reply_roots_after_a_shift() {
+        let mut windows = HistoryWindows::default();
+        let mut input = DialogInput::default();
+        input.message.id = 33;
+        input.history = (1..=33)
+            .rev()
+            .map(|message_id| HistoryMessage {
+                message_id,
+                text: format!("m{message_id}"),
+                reply_to_id: if message_id == 33 { 1 } else { 0 },
+                ..Default::default()
+            })
+            .collect();
+        windows.select(&mut input);
+        let width = input.llm_history_limit(DEFAULT_CONTEXT_HISTORY_LIMIT);
+        assert_eq!(width, 24);
+        let messages = select_llm_history_messages_for_context(&input.history, width, 33, 0);
+        assert_eq!(messages.len(), 25);
+        assert_eq!(messages[0].message_id, 1);
+        assert_eq!(messages[1].message_id, 9);
+    }
+
+    #[test]
     fn select_history_messages_for_context_includes_reply_ancestor_beyond_limit() {
         let turns = vec![
             HistoryMessage {
@@ -1068,7 +1221,19 @@ mod tests {
             },
         ];
 
-        let got = select_llm_history_messages_for_context(&turns, 10, 5, 3);
+        let mut input = DialogInput {
+            history: turns,
+            ..Default::default()
+        };
+        input.context.thread_id = Some(3);
+        input.message.id = 5;
+        HistoryWindows::default().select(&mut input);
+        let got = select_llm_history_messages_for_context(
+            &input.history,
+            input.llm_history_limit(11),
+            5,
+            3,
+        );
 
         assert_eq!(
             got.iter().map(|turn| turn.message_id).collect::<Vec<_>>(),

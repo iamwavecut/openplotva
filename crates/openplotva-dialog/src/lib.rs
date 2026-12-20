@@ -25,7 +25,7 @@ pub use leak_guard::{DialogLeak, ReplyLeakGuard, ReplyLeakGuardBuilder};
 pub use history::{
     CapturedMemory, DEFAULT_CONTEXT_HISTORY_LIMIT, DailyPersona, DialogContext, DialogInput,
     DialogMessage, DialogOutput, DialogSampling, DialogTraceArtifacts, DialogTraceUsage,
-    DialogUser, HistoryMessage, MESSAGE_KIND_TEXT, MESSAGE_KIND_TOOL_REQUEST,
+    DialogUser, HistoryMessage, HistoryWindows, MESSAGE_KIND_TEXT, MESSAGE_KIND_TOOL_REQUEST,
     MESSAGE_KIND_TOOL_RESPONSE, MessageKind, MultimodalImage, Persona, PersonaSnapshot,
     REPLY_CHAIN_MEDIA_DEPTH, REPLY_CHAIN_NEAR_DEPTH, ROLE_MODEL, ROLE_TOOL, ROLE_USER, SettingKv,
     TurnContextArtifact, clone_history_messages, conversation_projection,
