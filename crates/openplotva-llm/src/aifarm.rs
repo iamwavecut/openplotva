@@ -4615,21 +4615,12 @@ pub fn build_initial_messages_with_prompt_store(
 #[must_use]
 pub fn reply_leak_guard(messages: &[ChatMessage], input: &DialogInput) -> ReplyLeakGuard {
     let bot_name = fallback_string(&input.context.bot_name, "Plotva");
-    let mut guard = ReplyLeakGuard::builder().sender(&bot_name);
+    let mut guard = ReplyLeakGuard::builder()
+        .sender(&bot_name)
+        .protected_text(&build_runtime_context(input));
     for message in messages {
-        let role = message.role.trim();
-        let is_runtime_context = role.eq_ignore_ascii_case("user")
-            && message.content.trim_start().starts_with("<chat_context");
-        if role.eq_ignore_ascii_case("system") {
+        if message.role.trim().eq_ignore_ascii_case("system") {
             guard = guard.protected_text(&message.content);
-        } else if is_runtime_context {
-            let end = message
-                .content
-                .find("</chat_context>")
-                .map_or(message.content.len(), |index| {
-                    index + "</chat_context>".len()
-                });
-            guard = guard.protected_text(&message.content[..end]);
         }
     }
     for turn in &input.history {
@@ -4657,13 +4648,7 @@ fn build_initial_messages(
         content_parts: Vec::new(),
         ..ChatMessage::default()
     });
-    messages.push(ChatMessage {
-        role: "user".to_owned(),
-        content: build_runtime_context(input),
-        content_parts: Vec::new(),
-        ..ChatMessage::default()
-    });
-
+    let mut current_index = None;
     let recent_openings = recent_reply_openings(input, history);
     for turn in history {
         let is_current =
@@ -4680,9 +4665,18 @@ fn build_initial_messages(
                 structured.original_text.clear();
                 message.content = format_message_body(&structured);
             }
+            if is_current {
+                current_index = Some(messages.len());
+            }
             messages.push(message);
         }
     }
+    let context = ChatMessage {
+        role: "user".to_owned(),
+        content: build_runtime_context(input),
+        ..ChatMessage::default()
+    };
+    messages.insert(current_index.unwrap_or(messages.len()), context);
     if let Some(note) = render_resample_note(input, prompts)? {
         append_resample_note(&mut messages, &note);
     }
@@ -6629,7 +6623,7 @@ pub fn build_session_history_with_limit(
     input: &DialogInput,
     max_history: usize,
 ) -> Vec<HistoryMessage> {
-    let history_limit = max_history.saturating_sub(1);
+    let history_limit = input.llm_history_limit(max_history);
     let thread_id = input.context.thread_id.unwrap_or_default();
     let selected = select_llm_history_messages_for_context(
         &input.history,
@@ -9621,6 +9615,55 @@ mod tests {
     }
 
     #[test]
+    fn runtime_context_follows_history_and_precedes_current_media_and_message()
+    -> Result<(), AifarmMessageError> {
+        let mut input = base_input();
+        input.message.id = 11;
+        input.message.text = "current question".into();
+        input.history.push(HistoryMessage {
+            role: ROLE_USER.into(),
+            text: "earlier text".into(),
+            message_id: 10,
+            ..Default::default()
+        });
+        input
+            .multimodal_images
+            .push(openplotva_dialog::MultimodalImage {
+                data_url: "data:image/png;base64,abc".into(),
+                ..Default::default()
+            });
+        let messages = build_default_initial_messages(&input)?;
+        let packet = &messages[1];
+        let (history, tail) = packet
+            .content
+            .split_once("<chat_context>")
+            .expect("runtime context");
+        assert!(history.contains("earlier text"));
+        assert!(tail.contains("<last_message"));
+        assert!(tail.contains("current question"));
+        assert_eq!(packet.content.matches("<chat_context>").count(), 1);
+        assert_eq!(packet.content_parts.len(), 4);
+        assert!(packet.content_parts[0].text.contains("earlier text"));
+        assert!(packet.content_parts[1].text.starts_with("<chat_context>"));
+        assert_eq!(packet.content_parts[2].part_type, "image_url");
+        assert!(packet.content_parts[3].text.contains("<last_message"));
+        input.timestamp = Some(at(13, 5));
+        input.user.full_name = "Another user".into();
+        input.reference_context = vec!["new memory".into()];
+        let next = build_default_initial_messages(&input)?;
+        assert_eq!(messages[0].content, next[0].content);
+        assert_eq!(
+            history,
+            next[1]
+                .content
+                .split_once("<chat_context>")
+                .expect("context")
+                .0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn initial_dynamic_user_context_includes_current_datetime() -> Result<(), AifarmMessageError> {
         let mut input = base_input();
         input.timestamp = Some(at(12, 0));
@@ -9655,8 +9698,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_image_intent_is_in_the_first_dynamic_message_not_only_history()
-    -> Result<(), AifarmMessageError> {
+    fn explicit_image_intent_is_in_the_runtime_context() -> Result<(), AifarmMessageError> {
         let mut input = base_input();
         input.message.meta.requested_tool = "draw_image".into();
         input.message.text = "Плотва, нарисуй рыбу".into();
