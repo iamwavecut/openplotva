@@ -51,6 +51,7 @@ pub mod llm_routing;
 pub mod maintenance;
 pub mod maintenance_notifications;
 mod memory_card_cache;
+pub mod private_topics;
 mod task_queue_listing;
 pub mod telegram_delivery;
 pub mod telegram_outbox;
@@ -877,7 +878,9 @@ pub const SQL_UPSERT_CHAT_HISTORY_RESET: &str = "INSERT INTO chat_history_resets
 pub const SQL_GET_CHAT_HISTORY_RESET_AT: &str =
     "SELECT reset_at FROM chat_history_resets WHERE chat_id = $1 AND thread_id = $2";
 
-pub const SQL_SELECT_RECENT_CHAT_HISTORY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE bucket_day >= ($2::timestamptz AT TIME ZONE 'UTC')::date AND bucket_day <= ($5::timestamptz AT TIME ZONE 'UTC')::date AND chat_id = $1 AND occurred_at > $2 AND occurred_at <= $5 AND ($3::integer = 0 OR thread_id <> $3 OR occurred_at > $4) AND (occurred_at < $5 OR (occurred_at = $5 AND message_id <= $6)) ORDER BY occurred_at DESC, message_id DESC, CASE kind WHEN 'text' THEN 1 WHEN 'tool_request' THEN 2 WHEN 'tool_response' THEN 3 ELSE 4 END DESC, entry_id DESC LIMIT $7";
+/// Groups (negative IDs) read the whole chat. In a private chat every topic, and the chat
+/// outside the topics, is a conversation of its own.
+pub const SQL_SELECT_RECENT_CHAT_HISTORY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE bucket_day >= ($2::timestamptz AT TIME ZONE 'UTC')::date AND bucket_day <= ($5::timestamptz AT TIME ZONE 'UTC')::date AND chat_id = $1 AND occurred_at > $2 AND occurred_at <= $5 AND ($1 < 0 OR thread_id = $3) AND ($3::integer = 0 OR thread_id <> $3 OR occurred_at > $4) AND (occurred_at < $5 OR (occurred_at = $5 AND message_id <= $6)) ORDER BY occurred_at DESC, message_id DESC, CASE kind WHEN 'text' THEN 1 WHEN 'tool_request' THEN 2 WHEN 'tool_response' THEN 3 ELSE 4 END DESC, entry_id DESC LIMIT $7";
 
 pub const SQL_SELECT_RECENT_THREAD_HISTORY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE bucket_day >= ($3::timestamptz AT TIME ZONE 'UTC')::date AND bucket_day <= ($4::timestamptz AT TIME ZONE 'UTC')::date AND chat_id = $1 AND thread_id = $2 AND thread_id <> 0 AND occurred_at > $3 AND occurred_at <= $4 AND (occurred_at < $4 OR (occurred_at = $4 AND message_id <= $5)) ORDER BY occurred_at DESC, message_id DESC, CASE kind WHEN 'text' THEN 1 WHEN 'tool_request' THEN 2 WHEN 'tool_response' THEN 3 ELSE 4 END DESC, entry_id DESC LIMIT $6";
 
@@ -885,8 +888,8 @@ pub const SQL_SELECT_CHAT_HISTORY_MESSAGE_PAYLOADS: &str = "SELECT payload::text
 
 /// Keyword (ILIKE) search over a chat's recent text history. Scoped by chat and
 /// optional thread; bounded by a time cutoff and a row limit so the scan stays cheap.
-pub const SQL_SEARCH_CHAT_HISTORY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND occurred_at > $2 AND ($3::integer = 0 OR thread_id = $3) AND kind = 'text' AND payload::text ILIKE $4 ORDER BY occurred_at DESC, message_id DESC, entry_id DESC LIMIT $5";
-pub const SQL_SELECT_RECENT_CHAT_HISTORY_BY_SENDER_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE bucket_day >= $2::date AND chat_id = $1 AND occurred_at > $3 AND ($4::integer = 0 OR thread_id = $4) AND kind = 'text' AND sender_id = $5 ORDER BY occurred_at DESC, message_id DESC, entry_id DESC LIMIT $6";
+pub const SQL_SEARCH_CHAT_HISTORY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND occurred_at > $2 AND (thread_id = $3 OR ($3::integer = 0 AND $1 < 0)) AND kind = 'text' AND payload::text ILIKE $4 ORDER BY occurred_at DESC, message_id DESC, entry_id DESC LIMIT $5";
+pub const SQL_SELECT_RECENT_CHAT_HISTORY_BY_SENDER_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE bucket_day >= $2::date AND chat_id = $1 AND occurred_at > $3 AND (thread_id = $4 OR ($4::integer = 0 AND $1 < 0)) AND kind = 'text' AND sender_id = $5 ORDER BY occurred_at DESC, message_id DESC, entry_id DESC LIMIT $6";
 
 pub const SQL_ENSURE_CHAT_HISTORY_PARTITION: &str =
     "SELECT ensure_chat_history_partition($1::date)";
@@ -924,7 +927,7 @@ WHERE w.id = doomed.id"#;
 
 pub const SQL_UPSERT_HISTORY_ENTRY: &str = "INSERT INTO chat_history_entries (bucket_day, chat_id, thread_id, message_id, entry_id, kind, role, occurred_at, sender_id, payload) VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb) ON CONFLICT (bucket_day, chat_id, entry_id) DO UPDATE SET thread_id = EXCLUDED.thread_id, message_id = EXCLUDED.message_id, kind = EXCLUDED.kind, role = EXCLUDED.role, occurred_at = EXCLUDED.occurred_at, sender_id = EXCLUDED.sender_id, payload = EXCLUDED.payload, updated_at = CURRENT_TIMESTAMP";
 
-pub const SQL_SELECT_CHAT_SUMMARY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND occurred_at > $2 AND occurred_at <= $3 AND kind = 'text' ORDER BY occurred_at ASC, message_id ASC, entry_id ASC";
+pub const SQL_SELECT_CHAT_SUMMARY_ENTRY_PAYLOADS: &str = "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND ($1 < 0 OR thread_id = 0) AND occurred_at > $2 AND occurred_at <= $3 AND kind = 'text' ORDER BY occurred_at ASC, message_id ASC, entry_id ASC";
 
 /// Count (capped by `$3`) chat-history entries newer than a given message id, used to gauge
 /// how much the chat has moved on since a placeholder was posted.
@@ -1415,7 +1418,8 @@ WHERE e.chat_id = $1
   AND e.occurred_at > COALESCE((
     SELECT r.reset_at
     FROM chat_history_resets AS r
-    WHERE r.chat_id = $1 AND r.thread_id = $2
+    WHERE r.chat_id = $1
+      AND r.thread_id = CASE WHEN $1 > 0 THEN e.thread_id ELSE $2 END
   ), '-infinity'::timestamptz)
 ORDER BY e.occurred_at ASC, e.message_id ASC, e.entry_id ASC
 LIMIT $8"#;
@@ -13845,7 +13849,7 @@ mod tests {
         );
         assert_eq!(
             super::SQL_SELECT_CHAT_SUMMARY_ENTRY_PAYLOADS,
-            "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND occurred_at > $2 AND occurred_at <= $3 AND kind = 'text' ORDER BY occurred_at ASC, message_id ASC, entry_id ASC"
+            "SELECT payload::text AS payload FROM chat_history_entries WHERE chat_id = $1 AND ($1 < 0 OR thread_id = 0) AND occurred_at > $2 AND occurred_at <= $3 AND kind = 'text' ORDER BY occurred_at ASC, message_id ASC, entry_id ASC"
         );
         assert_eq!(
             super::SQL_SELECT_THREAD_SUMMARY_ENTRY_PAYLOADS,

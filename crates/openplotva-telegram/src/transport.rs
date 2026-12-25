@@ -377,6 +377,24 @@ impl TelegramOutboundExecuteError {
         }
     }
 
+    /// Whether the topic the message was meant for is gone.
+    pub fn is_topic_missing(&self) -> bool {
+        let description = match self {
+            Self::Telegram(ExecuteError::Response(response))
+                if response.error_code() == Some(400) =>
+            {
+                response.description()
+            }
+            Self::Rich(RichApiError::Api {
+                code: 400,
+                description,
+                ..
+            }) => description,
+            _ => return false,
+        };
+        contains_any_ascii_fold(description, TOPIC_MISSING_ERROR_FRAGMENTS)
+    }
+
     pub fn is_permission_error(&self) -> bool {
         match self {
             Self::Telegram(error) => classify_telegram_send_error(error).permission_error,
@@ -756,6 +774,12 @@ const REPLY_MISSING_ERROR_FRAGMENTS: &[&str] = &[
     "message to reply not found",
     "message to be replied not found",
     "reply_to_message not found",
+];
+
+const TOPIC_MISSING_ERROR_FRAGMENTS: &[&str] = &[
+    "message thread not found",
+    "topic_deleted",
+    "topic_id_invalid",
 ];
 
 fn contains_any_ascii_fold(haystack: &str, needles: &[&str]) -> bool {
@@ -1384,6 +1408,25 @@ mod tests {
         let forbidden = response_error(403, "Forbidden")?;
         assert!(!telegram_execute_error_is_reply_missing(&forbidden));
 
+        Ok(())
+    }
+
+    #[test]
+    fn topic_missing_classifier_reads_both_transports() -> Result<(), Box<dyn std::error::Error>> {
+        for (text, missing) in [
+            ("Bad Request: message thread not found", true),
+            ("Bad Request: TOPIC_DELETED", true),
+            ("Bad Request: message to be replied not found", false),
+        ] {
+            let plain = TelegramOutboundExecuteError::Telegram(response_error(400, text)?);
+            let rich = TelegramOutboundExecuteError::Rich(RichApiError::Api {
+                code: 400,
+                description: text.to_owned(),
+                retry_after: None,
+            });
+            assert_eq!(plain.is_topic_missing(), missing, "{text}");
+            assert_eq!(rich.is_topic_missing(), missing, "{text}");
+        }
         Ok(())
     }
 

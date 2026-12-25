@@ -550,7 +550,13 @@ where
 pub fn summary_request_from_dialog_tool(
     request: &HistorySummaryRequest,
 ) -> Result<SummaryRequest, HistorySummaryServiceError> {
-    let (scope, thread_id) = history_summary_scope(&request.scope, request.context.thread_id);
+    // A private topic is a conversation of its own, so "the whole chat" means that topic.
+    let scope = if request.context.chat_id > 0 {
+        SummaryScope::Thread.as_str()
+    } else {
+        &request.scope
+    };
+    let (scope, thread_id) = history_summary_scope(scope, request.context.thread_id);
     Ok(SummaryRequest {
         chat_id: request.context.chat_id,
         thread_id,
@@ -575,8 +581,13 @@ where
         return Err(HistorySummaryInputError::ChatIdRequired);
     }
     let request = normalize_summary_request(request);
-    let chat_reset_at = store.history_reset_at(request.chat_id, 0).await?;
-    let thread_reset_at = if request.scope == SummaryScope::Thread && request.thread_id != 0 {
+    let thread_scope = request.scope == SummaryScope::Thread && request.thread_id != 0;
+    let chat_reset_at = if thread_scope && request.chat_id > 0 {
+        None
+    } else {
+        store.history_reset_at(request.chat_id, 0).await?
+    };
+    let thread_reset_at = if thread_scope {
         store
             .history_reset_at(request.chat_id, request.thread_id)
             .await?
@@ -1556,7 +1567,7 @@ mod tests {
         let got = summary_request_from_dialog_tool(&HistorySummaryRequest {
             context: ToolContext {
                 invocation_id: None,
-                chat_id: 100,
+                chat_id: -100,
                 thread_id: Some(7),
                 user_id: 55,
                 ..ToolContext::default()
@@ -1568,7 +1579,7 @@ mod tests {
         })
         .expect("request");
 
-        assert_eq!(got.chat_id, 100);
+        assert_eq!(got.chat_id, -100);
         assert_eq!(got.thread_id, 0);
         assert_eq!(got.requested_by_user_id, 55);
         assert_eq!(got.scope, SummaryScope::Chat);
@@ -1577,6 +1588,24 @@ mod tests {
             got.since,
             Some(OffsetDateTime::parse("2026-05-20T08:00:00Z", &Rfc3339).expect("utc"))
         );
+
+        for (thread_id, expected) in [
+            (Some(7), (SummaryScope::Thread, 7)),
+            (None, (SummaryScope::Chat, 0)),
+        ] {
+            let private = summary_request_from_dialog_tool(&HistorySummaryRequest {
+                context: ToolContext {
+                    chat_id: 100,
+                    thread_id,
+                    user_id: 100,
+                    ..ToolContext::default()
+                },
+                scope: "chat".to_owned(),
+                ..HistorySummaryRequest::default()
+            })
+            .expect("private request");
+            assert_eq!((private.scope, private.thread_id), expected);
+        }
 
         let err = summary_request_from_dialog_tool(&HistorySummaryRequest {
             since: "not-time".to_owned(),

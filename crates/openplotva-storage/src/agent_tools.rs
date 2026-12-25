@@ -11,7 +11,7 @@ impl PostgresHistoryStore {
         thread_id: i32,
         after: i32,
     ) -> Result<Vec<Value>, StorageError> {
-        let rows = sqlx::query("SELECT message_id, sender_id, payload FROM chat_history_entries WHERE chat_id=$1 AND thread_id=$2 AND message_id>$3 AND kind='text' AND occurred_at > COALESCE((SELECT max(reset_at) FROM chat_history_resets r WHERE r.chat_id=chat_history_entries.chat_id AND (r.thread_id=0 OR r.thread_id=chat_history_entries.thread_id)), '-infinity') ORDER BY message_id ASC LIMIT 100")
+        let rows = sqlx::query("SELECT message_id, sender_id, payload FROM chat_history_entries WHERE chat_id=$1 AND thread_id=$2 AND message_id>$3 AND kind='text' AND occurred_at > COALESCE((SELECT max(reset_at) FROM chat_history_resets r WHERE r.chat_id=chat_history_entries.chat_id AND (r.thread_id=chat_history_entries.thread_id OR (r.thread_id=0 AND r.chat_id<0))), '-infinity') ORDER BY message_id ASC LIMIT 100")
             .bind(chat_id).bind(thread_id).bind(after).fetch_all(&self.pool).await?;
         rows.into_iter().map(|row| Ok(json!({"message_id":row.try_get::<i32,_>("message_id")?,"user_id":row.try_get::<i64,_>("sender_id")?,"message":row.try_get::<Value,_>("payload")?}))).collect()
     }
@@ -29,7 +29,7 @@ impl PostgresHistoryStore {
             FROM chat_history_entries e
             WHERE chat_id = $1 AND thread_id = $2 AND kind = 'text'
               AND occurred_at > COALESCE((SELECT max(reset_at) FROM chat_history_resets r
-                  WHERE r.chat_id = e.chat_id AND (r.thread_id = 0 OR r.thread_id = e.thread_id)), '-infinity')
+                  WHERE r.chat_id = e.chat_id AND (r.thread_id = e.thread_id OR (r.thread_id = 0 AND r.chat_id < 0))), '-infinity')
               AND (cardinality($3::integer[]) = 0 OR message_id = ANY($3))
               AND ($4 = '' OR payload::text ILIKE '%' || $4 || '%')
               AND ($5::bigint = 0 OR sender_id = $5)

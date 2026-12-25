@@ -694,8 +694,14 @@ async fn process_claimed_operation<Transport, Jobs>(
     };
 
     let response_kind = response_kind_name(command.response_kind());
-    let reply_missing_replacement =
-        reply_missing_replacement_payload(command.method(), &operation.payload);
+    let replacements = MissingTargetReplacements {
+        reply: reply_missing_replacement_payload(command.method(), &operation.payload),
+        topic: operation
+            .chat_id
+            .is_some_and(|chat_id| chat_id > 0)
+            .then(|| topic_missing_replacement_payload(command.method(), &operation.payload))
+            .flatten(),
+    };
     match store
         .mark_request_started(operation.id, operation.lease_token)
         .await
@@ -784,7 +790,7 @@ async fn process_claimed_operation<Transport, Jobs>(
                 jobs,
                 &operation,
                 error,
-                reply_missing_replacement.as_ref(),
+                &replacements,
                 config.max_attempts,
                 report,
             )
@@ -954,7 +960,7 @@ async fn handle_send_error<Jobs>(
     jobs: &Jobs,
     operation: &ClaimedTelegramOutboxOperation,
     error: TelegramOutboundExecuteError,
-    reply_missing_replacement: Option<&Value>,
+    replacements: &MissingTargetReplacements,
     max_attempts: i32,
     report: &mut TelegramOutboxWorkerReport,
 ) where
@@ -1000,7 +1006,7 @@ async fn handle_send_error<Jobs>(
     if error.is_reply_missing()
         && !(operation.batch_id.starts_with("gradius-utility:v1:")
             && operation.batch_id.split(':').nth(3) == Some("image-job"))
-        && let Some(replacement) = reply_missing_replacement
+        && let Some(replacement) = &replacements.reply
     {
         let transitioned = store
             .retry_operation(
@@ -1014,6 +1020,24 @@ async fn handle_send_error<Jobs>(
             )
             .await;
         record_retry_transition(transitioned, report, "persist reply-missing retry");
+        return;
+    }
+
+    if error.is_topic_missing()
+        && let Some(replacement) = &replacements.topic
+    {
+        let transitioned = store
+            .retry_operation(
+                operation.id,
+                operation.lease_token,
+                OffsetDateTime::now_utc(),
+                "topic_missing_to_main_chat",
+                &error_text,
+                http_status,
+                Some(replacement),
+            )
+            .await;
+        record_retry_transition(transitioned, report, "persist topic-missing retry");
         return;
     }
 
@@ -1373,6 +1397,29 @@ fn reply_missing_replacement_payload(
         if options.contains_key("allow_sending_without_reply") {
             options.insert("allow_sending_without_reply".to_owned(), Value::Bool(false));
         }
+    }
+    changed.then_some(replacement)
+}
+
+/// Payloads for a second try when Telegram says that the target of the first is gone.
+struct MissingTargetReplacements {
+    reply: Option<Value>,
+    /// Private chats only: a user who deleted a topic still gets the finished answer,
+    /// outside the topics. In a group it would land in front of other people.
+    topic: Option<Value>,
+}
+
+fn topic_missing_replacement_payload(
+    method: &TelegramOutboundMethod,
+    current_payload: &Value,
+) -> Option<Value> {
+    let mut replacement = reply_missing_replacement_payload(method, current_payload)
+        .unwrap_or_else(|| current_payload.clone());
+    let object = replacement.as_object_mut()?;
+    let mut changed = object.remove("MessageThreadID").is_some();
+    changed |= object.remove("message_thread_id").is_some();
+    if let Some(options) = object.get_mut("options").and_then(Value::as_object_mut) {
+        changed |= options.remove("message_thread_id").is_some();
     }
     changed.then_some(replacement)
 }
@@ -2374,6 +2421,48 @@ mod tests {
 
         assert!(replacement.get("reply_parameters").is_none());
         assert_eq!(replacement["photo"], "photo-id");
+    }
+
+    #[test]
+    fn topic_missing_replacement_drops_the_topic_and_the_reply() {
+        let method = TelegramOutboundMethod::from(
+            carapax::types::SendMessage::new(42, "answer").with_message_thread_id(7),
+        );
+        let (_, bytes) = snapshot_outbound_method(&method).expect("snapshot");
+        let original = serde_json::from_slice::<Value>(&bytes).expect("payload");
+        let replacement =
+            topic_missing_replacement_payload(&method, &original).expect("replacement payload");
+        let bytes = serde_json::to_vec(&replacement).expect("bytes");
+        let replayed = openplotva_telegram::replay_outbound_method(method.kind(), &bytes)
+            .expect("replayed method");
+        let TelegramOutboundMethod::SendMessage(replayed) = replayed else {
+            panic!("expected sendMessage");
+        };
+        let wire = serde_json::to_value(replayed).expect("wire payload");
+        assert_eq!(wire["text"], "answer");
+        assert!(wire.get("message_thread_id").is_none());
+
+        let photo = TelegramOutboundMethod::from(carapax::types::SendPhoto::new(
+            42,
+            carapax::types::InputFile::file_id("photo-id"),
+        ));
+        let replacement = topic_missing_replacement_payload(
+            &photo,
+            &json!({
+                "chat_id": 42,
+                "photo": "photo-id",
+                "message_thread_id": 7,
+                "reply_parameters": {"message_id": 7}
+            }),
+        );
+        assert_eq!(
+            replacement,
+            Some(json!({"chat_id": 42, "photo": "photo-id"}))
+        );
+        assert_eq!(
+            topic_missing_replacement_payload(&photo, &json!({"chat_id": 42, "photo": "photo-id"})),
+            None
+        );
     }
 
     #[test]
