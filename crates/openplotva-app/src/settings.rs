@@ -1427,7 +1427,7 @@ where
             .as_ref()
             .map(|topic| topic.topic_id),
         id: message.chat.get_id().into(),
-        is_forum: false,
+        is_forum: message.message_thread_id.is_some(),
     };
     let user_id = message
         .sender
@@ -1448,8 +1448,8 @@ where
     let reply_to = ReplyMessageRef {
         message_id: message.id,
         chat,
-        is_topic_message: false,
-        message_thread_id: 0,
+        is_topic_message: message.message_thread_id.is_some(),
+        message_thread_id: message.message_thread_id.unwrap_or_default(),
     };
     let report = queue_text_message_parts(
         queue,
@@ -3630,6 +3630,33 @@ mod tests {
             json!("https://plotva.example/settings/index.html?signature=780e28cf")
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_settings_command_answers_in_its_topic() -> Result<(), Box<dyn Error>> {
+        let queue = DispatcherQueue::new(DispatcherConfig::default());
+        let mut update = private_settings_update()?;
+        let super::UpdateType::Message(message) = &mut update.update_type else {
+            return Err("expected a message".into());
+        };
+        message.message_thread_id = Some(700);
+
+        handle_private_settings_command_update(
+            &queue,
+            &update,
+            "PlotvaBot",
+            "https://plotva.example",
+            || "settings-v1".to_owned(),
+        )
+        .await?;
+
+        let method = queue
+            .dequeue_immediate()
+            .and_then(|item| item.into_method())
+            .expect("queued settings method");
+        let value = serde_json::to_value(method_as_value(method)?)?;
+        assert_eq!(value["message_thread_id"], json!(700));
         Ok(())
     }
 

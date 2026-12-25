@@ -365,6 +365,14 @@ pub const PRIVATE_COMMANDS: &[CommandSpec] = &[
         description: "Сбросить контекст диалога",
     },
     CommandSpec {
+        command: "topic",
+        description: "Новый топик со своей историей: /topic Название",
+    },
+    CommandSpec {
+        command: "topics",
+        description: "Мои топики: открыть, переименовать, удалить",
+    },
+    CommandSpec {
         command: HELP_COMMAND,
         description: "Краткая справка о возможностях",
     },
@@ -794,7 +802,8 @@ mod tests {
                 .map(|command| command.command)
                 .collect::<Vec<_>>(),
             [
-                "reset", "help", "settings", "vip", "draw", "video", "gif", "song", "donate"
+                "reset", "topic", "topics", "help", "settings", "vip", "draw", "video", "gif",
+                "song", "donate"
             ]
         );
         assert_eq!(

@@ -592,13 +592,18 @@ impl PostgresDialogInputMaterializer {
         }
 
         let thread_id = params.thread_id.unwrap_or_default();
-        let chat_reset_at = self
-            .history_reset_at(params.chat_id, 0)
-            .await
-            .map_err(|error| DialogInputMaterializationError::History {
-                message: format!("chat {} reset: {error}", params.chat_id),
-            })?
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        // A reset outside the topics of a private chat clears only the messages there.
+        let private_topic = params.chat_id > 0 && thread_id != 0;
+        let chat_reset_at = if private_topic {
+            OffsetDateTime::UNIX_EPOCH
+        } else {
+            self.history_reset_at(params.chat_id, 0)
+                .await
+                .map_err(|error| DialogInputMaterializationError::History {
+                    message: format!("chat {} reset: {error}", params.chat_id),
+                })?
+                .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        };
         let thread_reset_at = if thread_id == 0 {
             OffsetDateTime::UNIX_EPOCH
         } else {

@@ -58,6 +58,7 @@ pub mod openrouter_free_pool;
 pub mod payments;
 pub mod permissions;
 mod persona_voice;
+pub mod private_topics;
 mod provider_transport;
 pub mod python_sandbox;
 pub mod rate_limits;
@@ -5146,10 +5147,28 @@ async fn start_runtime_workers(
             bot_identity.username.clone(),
             rates_command,
         ));
+        // Before the commands above: a new topic name may look like one of them.
+        let private_topics = Arc::new(private_topics::PrivateTopicsUpdateHandler::new(
+            Arc::new(private_topics::PrivateTopics::new(
+                Arc::clone(&telegram_effects) as _,
+                Arc::new(private_topics::PostgresTopicRecords::new(
+                    openplotva_storage::private_topics::PostgresPrivateTopicStore::new(
+                        service_clients.postgres.clone(),
+                    ),
+                    history_store.clone(),
+                )),
+                Arc::new(private_topics::RoutedTopicNamer::new(
+                    attempt_walker.clone(),
+                    config,
+                )),
+                bot_identity.username.clone(),
+            )),
+            checkin_command,
+        ));
         let post_service_blocked_gate =
             Arc::new(message_gate::PostServiceBlockedChatUpdateHandler::new(
                 Arc::new(service_clients.redis.blocked_chat_store()),
-                checkin_command,
+                private_topics,
             ));
         let settings_control_queue = Arc::new(settings::ProjectionAwareSettingsControlQueue::new(
             Arc::clone(&control_queue_for_updates),

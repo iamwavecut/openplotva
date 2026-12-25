@@ -135,6 +135,8 @@ pub struct SuccessfulPayment {
 pub struct SuccessfulPaymentMessage {
     /// Telegram chat ID used for the response message.
     pub chat_id: i64,
+    /// Topic the payment was made in.
+    pub thread_id: Option<i32>,
     /// Telegram message ID used as the response anchor.
     pub message_id: i32,
     /// Paying Telegram user.
@@ -147,6 +149,8 @@ pub struct SuccessfulPaymentMessage {
 pub struct PaymentTextMessage<'value> {
     /// Telegram chat ID.
     pub chat_id: i64,
+    /// Topic the answer belongs to.
+    pub thread_id: Option<i32>,
     /// Telegram message ID used as the response anchor.
     pub reply_to_message_id: i32,
     /// Message text.
@@ -295,6 +299,8 @@ pub enum PaymentUpdateRoute {
 pub struct InvoiceButtonMessage {
     /// Telegram chat ID.
     pub chat_id: i64,
+    /// Topic where the user asked for the invoice.
+    pub thread_id: Option<i32>,
     /// HTML message text.
     pub text: String,
     /// Inline URL button text.
@@ -1041,10 +1047,7 @@ pub trait VipStatusEffects {
 
     fn send_vip_status_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error>;
 }
 
@@ -1114,10 +1117,7 @@ pub trait PaymentInvoiceEffects {
 
     fn send_invoice_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error>;
 }
 
@@ -1186,18 +1186,10 @@ impl PaymentInvoiceEffects for openplotva_telegram::TelegramClient {
 
     fn send_invoice_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
         Box::pin(async move {
-            let methods = invoice_error_text_send_message_methods(
-                chat_id,
-                reply_to_message_id,
-                text,
-                parse_mode,
-            )?;
+            let methods = invoice_error_text_send_message_methods(&message)?;
             for method in methods {
                 let _message: carapax::types::Message = self.execute(method).await?;
             }
@@ -1281,18 +1273,10 @@ impl VipStatusEffects for openplotva_telegram::TelegramClient {
 
     fn send_vip_status_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
         Box::pin(async move {
-            let methods = invoice_error_text_send_message_methods(
-                chat_id,
-                reply_to_message_id,
-                text,
-                parse_mode,
-            )?;
+            let methods = invoice_error_text_send_message_methods(&message)?;
             for method in methods {
                 let _message: carapax::types::Message = self.execute(method).await?;
             }
@@ -1368,26 +1352,7 @@ where
         message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
         Box::pin(async move {
-            let chat = openplotva_telegram::ChatRef {
-                direct_messages_topic_id: None,
-                id: message.chat_id,
-                is_forum: false,
-            };
-            let request = openplotva_telegram::TextMessageRequest {
-                chat: Some(chat),
-                message_thread_id: 0,
-                disable_notification: false,
-                allow_sending_without_reply: None,
-                text: message.text.to_owned(),
-                render_as: message.parse_mode.to_owned(),
-                reply_markup: None,
-            };
-            let reply_to = openplotva_telegram::ReplyMessageRef {
-                message_id: i64::from(message.reply_to_message_id),
-                chat,
-                is_topic_message: false,
-                message_thread_id: 0,
-            };
+            let (request, reply_to) = payment_text_request(&message);
             crate::virtual_messages::queue_text_message_parts(
                 &self.queue,
                 crate::virtual_messages::QueueTextRequest {
@@ -1481,13 +1446,9 @@ where
 
     fn send_invoice_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
-        self.invoice
-            .send_invoice_error_text(chat_id, reply_to_message_id, text, parse_mode)
+        self.invoice.send_invoice_error_text(message)
     }
 }
 
@@ -1615,14 +1576,14 @@ pub fn invoice_button_send_message_method(
     let chat = openplotva_telegram::ChatRef {
         direct_messages_topic_id: None,
         id: message.chat_id,
-        is_forum: false,
+        is_forum: message.thread_id.is_some(),
     };
     let button =
         openplotva_telegram::build_inline_keyboard_button_url(&message.button_text, &message.url);
     let reply_markup = openplotva_telegram::ReplyMarkup::from([[button]]);
     let req = openplotva_telegram::TextMessageRequest {
         chat: Some(chat),
-        message_thread_id: 0,
+        message_thread_id: message.thread_id.map(i64::from).unwrap_or_default(),
         disable_notification: false,
         allow_sending_without_reply: None,
         text: message.text.clone(),
@@ -1632,33 +1593,41 @@ pub fn invoice_button_send_message_method(
     openplotva_telegram::build_text_message_method(&req, chat, None, message.text.clone(), true)
 }
 
-fn invoice_error_text_send_message_methods(
-    chat_id: i64,
-    reply_to_message_id: i32,
-    text: &str,
-    parse_mode: &str,
-) -> Result<Vec<openplotva_telegram::SendMessage>, openplotva_telegram::OutboundBuildError> {
+fn payment_text_request(
+    message: &PaymentTextMessage<'_>,
+) -> (
+    openplotva_telegram::TextMessageRequest,
+    openplotva_telegram::ReplyMessageRef,
+) {
+    let message_thread_id = message.thread_id.map(i64::from).unwrap_or_default();
     let chat = openplotva_telegram::ChatRef {
         direct_messages_topic_id: None,
-        id: chat_id,
-        is_forum: false,
+        id: message.chat_id,
+        is_forum: message.thread_id.is_some(),
     };
-    let req = openplotva_telegram::TextMessageRequest {
+    let request = openplotva_telegram::TextMessageRequest {
         chat: Some(chat),
-        message_thread_id: 0,
+        message_thread_id,
         disable_notification: false,
         allow_sending_without_reply: None,
-        text: text.to_owned(),
-        render_as: parse_mode.to_owned(),
+        text: message.text.to_owned(),
+        render_as: message.parse_mode.to_owned(),
         reply_markup: None,
     };
     let reply_to = openplotva_telegram::ReplyMessageRef {
-        message_id: i64::from(reply_to_message_id),
+        message_id: i64::from(message.reply_to_message_id),
         chat,
-        is_topic_message: false,
-        message_thread_id: 0,
+        is_topic_message: message.thread_id.is_some(),
+        message_thread_id,
     };
-    openplotva_telegram::build_text_message_methods(&req, Some(&reply_to))
+    (request, reply_to)
+}
+
+fn invoice_error_text_send_message_methods(
+    message: &PaymentTextMessage<'_>,
+) -> Result<Vec<openplotva_telegram::SendMessage>, openplotva_telegram::OutboundBuildError> {
+    let (request, reply_to) = payment_text_request(message);
+    openplotva_telegram::build_text_message_methods(&request, Some(&reply_to))
 }
 
 #[must_use]
@@ -1919,14 +1888,11 @@ impl VipStatusEffects for RichPaymentEffects {
 
     fn send_vip_status_error_text<'a>(
         &'a self,
-        chat_id: i64,
-        reply_to_message_id: i32,
-        text: &'a str,
-        parse_mode: &'a str,
+        message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
         Box::pin(async move {
             self.inner
-                .send_vip_status_error_text(chat_id, reply_to_message_id, text, parse_mode)
+                .send_vip_status_error_text(message)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -2604,6 +2570,7 @@ where
 
     let message = InvoiceButtonMessage {
         chat_id: params.chat_id,
+        thread_id: params.thread_id,
         text: subscription_invoice_message_text(),
         button_text: SUBSCRIPTION_INVOICE_BUTTON_TEXT.to_owned(),
         url: invoice_url,
@@ -2648,6 +2615,7 @@ where
 
     let message = InvoiceButtonMessage {
         chat_id: params.chat_id,
+        thread_id: params.thread_id,
         text: donation_invoice_message_text(),
         button_text: donation_invoice_button_text(params.data.amount),
         url: invoice_url,
@@ -2666,12 +2634,13 @@ where
     Effects: PaymentInvoiceEffects + Sync,
 {
     let _ = effects
-        .send_invoice_error_text(
-            params.chat_id,
-            params.message_id,
+        .send_invoice_error_text(PaymentTextMessage {
+            chat_id: params.chat_id,
+            thread_id: params.thread_id,
+            reply_to_message_id: params.message_id,
             text,
-            openplotva_telegram::TELEGRAM_PARSE_MODE_HTML,
-        )
+            parse_mode: openplotva_telegram::TELEGRAM_PARSE_MODE_HTML,
+        })
         .await;
 }
 
@@ -3574,6 +3543,7 @@ where
             send_vip_status_error_text(
                 effects,
                 chat_id,
+                message_thread_id,
                 reply_to_message_id,
                 VIP_STATUS_DETAILS_ERROR_TEXT,
             )
@@ -3585,6 +3555,7 @@ where
             send_vip_status_error_text(
                 effects,
                 chat_id,
+                message_thread_id,
                 reply_to_message_id,
                 VIP_SUBSCRIPTION_DETAILS_ERROR_TEXT,
             )
@@ -3605,18 +3576,20 @@ where
 async fn send_vip_status_error_text<Effects>(
     effects: &Effects,
     chat_id: i64,
+    thread_id: Option<i32>,
     reply_to_message_id: i32,
     text: &str,
 ) where
     Effects: VipStatusEffects + Sync,
 {
     let _ = effects
-        .send_vip_status_error_text(
+        .send_vip_status_error_text(PaymentTextMessage {
             chat_id,
+            thread_id,
             reply_to_message_id,
             text,
-            openplotva_telegram::TELEGRAM_PARSE_MODE_HTML,
-        )
+            parse_mode: openplotva_telegram::TELEGRAM_PARSE_MODE_HTML,
+        })
         .await;
 }
 
@@ -4566,6 +4539,7 @@ async fn send_admin_grant_vip_text<Effects>(
     let _ = effects
         .send_admin_grant_vip_text(PaymentTextMessage {
             chat_id: command.chat_id,
+            thread_id: None,
             reply_to_message_id: command.message_id,
             text,
             parse_mode: "",
@@ -4862,6 +4836,7 @@ async fn send_admin_cancel_vip_text<Effects>(
     let _ = effects
         .send_admin_cancel_vip_text(PaymentTextMessage {
             chat_id: command.chat_id,
+            thread_id: None,
             reply_to_message_id: command.message_id,
             text,
             parse_mode: "",
@@ -5149,6 +5124,7 @@ async fn send_admin_refund_text<Effects>(
     let _ = effects
         .send_admin_refund_text(PaymentTextMessage {
             chat_id: command.chat_id,
+            thread_id: None,
             reply_to_message_id: command.message_id,
             text,
             parse_mode: "",
@@ -5340,6 +5316,7 @@ pub fn successful_payment_message_from_control_job(
     let payment = params.data.payment.as_ref()?;
     Some(SuccessfulPaymentMessage {
         chat_id: params.chat_id,
+        thread_id: params.thread_id,
         message_id: params.message_id,
         user: user_state_from_control_job(params),
         payment: SuccessfulPayment {
@@ -5403,6 +5380,10 @@ fn successful_payment_message_from_message(
     }
     Some(SuccessfulPaymentMessage {
         chat_id: message.chat.get_id().into(),
+        thread_id: message
+            .message_thread_id
+            .and_then(|thread_id| i32::try_from(thread_id).ok())
+            .filter(|thread_id| *thread_id != 0),
         message_id: i32::try_from(message.id).ok()?,
         user: user_state_from_telegram_user(user),
         payment,
@@ -5853,6 +5834,7 @@ async fn send_payment_text<Effects>(
     let _ = effects
         .send_text(PaymentTextMessage {
             chat_id: message.chat_id,
+            thread_id: message.thread_id,
             reply_to_message_id: message.message_id,
             text,
             parse_mode,
@@ -9255,6 +9237,7 @@ mod tests {
         effects
             .send_text(PaymentTextMessage {
                 chat_id: 42,
+                thread_id: None,
                 reply_to_message_id: 100,
                 text: "hello <b>VIP</b>",
                 parse_mode: openplotva_telegram::TELEGRAM_PARSE_MODE_HTML,
@@ -10849,6 +10832,7 @@ mod tests {
             effects.invoice_messages(),
             vec![InvoiceButtonMessage {
                 chat_id: 1000,
+                thread_id: None,
                 text: expected_subscription_invoice_message_text(),
                 button_text: "💎 Оформить VIP подписку".to_owned(),
                 url: "https://t.me/invoice-vip".to_owned(),
@@ -10967,6 +10951,7 @@ mod tests {
         effects
             .send_invoice_button_message(InvoiceButtonMessage {
                 chat_id: 1000,
+                thread_id: None,
                 text: expected_subscription_invoice_message_text(),
                 button_text: "💎 Оформить VIP подписку".to_owned(),
                 url: invoice_url,
@@ -10976,6 +10961,7 @@ mod tests {
         effects
             .send_text(PaymentTextMessage {
                 chat_id: 1000,
+                thread_id: None,
                 reply_to_message_id: 77,
                 text: "Спасибо за поддержку!",
                 parse_mode: "HTML",
@@ -11028,6 +11014,7 @@ mod tests {
             effects.invoice_messages(),
             vec![InvoiceButtonMessage {
                 chat_id: 1000,
+                thread_id: None,
                 text: donation_invoice_message_text(),
                 button_text: "🌟 Отправить донат 777 звезд?".to_owned(),
                 url: "https://t.me/invoice-donation".to_owned(),
@@ -11429,6 +11416,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let method = invoice_button_send_message_method(&InvoiceButtonMessage {
             chat_id: 1000,
+            thread_id: None,
             text: expected_subscription_invoice_message_text(),
             button_text: "💎 Оформить VIP подписку".to_owned(),
             url: "https://t.me/invoice-vip".to_owned(),
@@ -11443,6 +11431,7 @@ mod tests {
         );
         assert_eq!(payload["parse_mode"], json!("HTML"));
         assert!(payload.get("reply_parameters").is_none());
+        assert!(payload.get("message_thread_id").is_none());
         assert_eq!(
             payload["reply_markup"]["inline_keyboard"][0][0]["text"],
             json!("💎 Оформить VIP подписку")
@@ -11450,6 +11439,41 @@ mod tests {
         assert_eq!(
             payload["reply_markup"]["inline_keyboard"][0][0]["url"],
             json!("https://t.me/invoice-vip")
+        );
+
+        let in_topic = invoice_button_send_message_method(&InvoiceButtonMessage {
+            chat_id: 1000,
+            thread_id: Some(77),
+            text: "VIP".to_owned(),
+            button_text: "Оплатить".to_owned(),
+            url: "https://t.me/invoice-vip".to_owned(),
+            parse_mode: "HTML".to_owned(),
+        })?;
+        assert_eq!(
+            serde_json::to_value(in_topic)?["message_thread_id"],
+            json!(77)
+        );
+
+        let text = PaymentTextMessage {
+            chat_id: 1000,
+            thread_id: Some(77),
+            reply_to_message_id: 5,
+            text: "Ошибка",
+            parse_mode: "HTML",
+        };
+        let in_topic = super::invoice_error_text_send_message_methods(&text)?;
+        assert_eq!(
+            serde_json::to_value(&in_topic[0])?["message_thread_id"],
+            json!(77)
+        );
+        let outside = super::invoice_error_text_send_message_methods(&PaymentTextMessage {
+            thread_id: None,
+            ..text
+        })?;
+        assert!(
+            serde_json::to_value(&outside[0])?
+                .get("message_thread_id")
+                .is_none()
         );
         Ok(())
     }
@@ -11532,6 +11556,7 @@ mod tests {
     fn sample_message(payload: &str, total_amount: i64) -> SuccessfulPaymentMessage {
         SuccessfulPaymentMessage {
             chat_id: 42,
+            thread_id: None,
             message_id: 100,
             user: UserState::new(
                 42,
@@ -12926,17 +12951,14 @@ mod tests {
 
         fn send_vip_status_error_text<'a>(
             &'a self,
-            chat_id: i64,
-            reply_to_message_id: i32,
-            text: &'a str,
-            parse_mode: &'a str,
+            message: PaymentTextMessage<'a>,
         ) -> PaymentEffectsFuture<'a, Self::Error> {
             Box::pin(async move {
                 self.lock().vip_status_error_texts.push((
-                    chat_id,
-                    reply_to_message_id,
-                    text.to_owned(),
-                    parse_mode.to_owned(),
+                    message.chat_id,
+                    message.reply_to_message_id,
+                    message.text.to_owned(),
+                    message.parse_mode.to_owned(),
                 ));
                 Ok(())
             })
@@ -13023,17 +13045,14 @@ mod tests {
 
         fn send_invoice_error_text<'a>(
             &'a self,
-            chat_id: i64,
-            reply_to_message_id: i32,
-            text: &'a str,
-            parse_mode: &'a str,
+            message: PaymentTextMessage<'a>,
         ) -> PaymentEffectsFuture<'a, Self::Error> {
             Box::pin(async move {
                 self.lock().invoice_error_texts.push((
-                    chat_id,
-                    reply_to_message_id,
-                    text.to_owned(),
-                    parse_mode.to_owned(),
+                    message.chat_id,
+                    message.reply_to_message_id,
+                    message.text.to_owned(),
+                    message.parse_mode.to_owned(),
                 ));
                 Ok(())
             })

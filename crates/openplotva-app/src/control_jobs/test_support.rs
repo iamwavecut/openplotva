@@ -89,10 +89,7 @@ impl PaymentInvoiceEffects for UnusedControlPorts {
     }
     fn send_invoice_error_text<'a>(
         &'a self,
-        _chat_id: i64,
-        _reply_to_message_id: i32,
-        _text: &'a str,
-        _parse_mode: &'a str,
+        _message: PaymentTextMessage<'a>,
     ) -> PaymentEffectsFuture<'a, Self::Error> {
         panic!("unexpected control executor port")
     }

@@ -20,6 +20,7 @@ mapping_scope: runtime ownership and traced feature paths
 | HTTP behavior and request state | `app/http/{auth,entities,settings,memory,shield,taskman,routing,observability,redis,ingress}.rs` |
 | HTTP entity/settings/Redis persistence | `storage/{entities,app_settings,redis_inspector}.rs`; GraphQL adapters project those same records |
 | Final rich delivery | `app/rich.rs::RichOutbox` prepares the existing Postgres outbox; `app/telegram_outbox.rs` sends and resolves actual receipts |
+| Topics in private chats | `app/private_topics.rs` (commands, buttons, automatic names), `storage/private_topics.rs` and migration 218 (registry; Bot API cannot list topics). History queries keep every private topic separate from the rest of the chat |
 | Song preparation and receipt metadata | `storage/songs.rs`; migrations 213/214 add nullable preparation and stable job identity without rewriting legacy rows |
 | Control jobs | `app/control_jobs.rs::PersistentControlJobQueue` calls shared taskman directly; one typed worker dispatches feature executors |
 | Worker assembly and lifecycle | Root creates dependencies and combines existing `RuntimeWorkerGroup`s; dispatcher, queue maintenance and memory groups own their actual inputs |
@@ -369,7 +370,7 @@ job-event markers (re-runs resolve `Sent` with `resent_skipped`).
 
 `callbacks.rs` (pre-handler: rate-limit, settings ack, route known handlers),
 `delete_message.rs`, `delete_drawing.rs` (multi-step VIP frame deletion),
-`delete_lyrics.rs`, `reset.rs` (history-reset cursor), `inline.rs`,
+`delete_lyrics.rs`, `reset.rs` (history-reset cursor), `private_topics.rs`, `inline.rs`,
 `edited.rs` (propagate edits into debounce/pending jobs), `skipped.rs`
 (drops unhandled update types), `reactions.rs` (👀/✍ lifecycle reactions,
 swallowed best-effort). Plus feature handlers: `admin.rs` (~4.9k, 11 admin

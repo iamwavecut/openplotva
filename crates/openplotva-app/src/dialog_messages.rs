@@ -2235,7 +2235,10 @@ fn bang_generation_command(word: &str) -> Option<GenerationCommand> {
 /// forum topic every message replies to the topic's first message, which is not a subject.
 fn command_subject_missing(message: &carapax::types::Message, rest_text: &str) -> bool {
     let replies = match &message.reply_to {
-        Some(TelegramReplyTo::Message(reply)) => message.message_thread_id != Some(reply.id),
+        Some(TelegramReplyTo::Message(reply)) => {
+            message.message_thread_id != Some(reply.id)
+                && !matches!(reply.data, TelegramMessageData::ForumTopicCreated(_))
+        }
         Some(_) => true,
         None => false,
     };
@@ -7144,6 +7147,18 @@ mod tests {
             command_subject_missing(&topic_root, ""),
             "the topic's first message is not a subject"
         );
+        // In a private chat the topic ID is not the ID of its first message.
+        let private_topic_root = message(json!({
+            "text": "/video",
+            "message_thread_id": 71,
+            "reply_to_message": {
+                "message_id": 70,
+                "date": 1_709_999_000,
+                "chat": {"id": 42, "type": "private", "first_name": "Ada"},
+                "forum_topic_created": {"name": "Видео", "icon_color": 7322096}
+            }
+        }))?;
+        assert!(command_subject_missing(&private_topic_root, ""));
         let photo = message(json!({
             "caption": "/video",
             "photo": [{"file_id": "f", "file_unique_id": "u", "width": 64, "height": 64}]

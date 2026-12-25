@@ -369,6 +369,7 @@ where
 
     let message = SuccessfulPaymentMessage {
         chat_id: payment.user.id,
+        thread_id: None,
         message_id: 0,
         user: payment.user.clone(),
         payment: SuccessfulPayment {
