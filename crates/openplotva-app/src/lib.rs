@@ -1363,6 +1363,32 @@ where
     }
 }
 
+const TELEGRAM_STARTUP_ATTEMPTS: u32 = 5;
+
+/// Repeat an idempotent startup request. One network failure must not end the process: the
+/// deployment takes the exit for a broken release and rolls it back.
+async fn retry_telegram_startup<T, E, Call, Request>(
+    request: &'static str,
+    mut call: Call,
+) -> Result<T, E>
+where
+    Call: FnMut() -> Request,
+    Request: std::future::Future<Output = Result<T, E>>,
+    E: fmt::Display,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(error) if attempt < TELEGRAM_STARTUP_ATTEMPTS => {
+                tracing::warn!(%error, request, attempt, "Telegram startup request failed, retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub async fn configure_telegram_bot_commands<C>(
     client: &C,
 ) -> Result<BotCommandSetupReport, BotCommandSetupError>
@@ -2973,10 +2999,11 @@ async fn start_runtime_workers(
         },
     )
     .context("create media uploader client")?;
-    let bot_identity = telegram
-        .execute(openplotva_telegram::build_get_bot_method())
-        .await
-        .context("get Telegram bot identity")?;
+    let bot_identity = retry_telegram_startup("getMe", || {
+        telegram.execute(openplotva_telegram::build_get_bot_method())
+    })
+    .await
+    .context("get Telegram bot identity")?;
     readiness_checks.push(ReadinessCheck::ok(
         "telegram_get_me",
         format!(
@@ -3064,9 +3091,11 @@ async fn start_runtime_workers(
         ));
         stream
     };
-    let command_report = configure_telegram_bot_commands(&telegram)
-        .await
-        .context("configure Telegram bot commands")?;
+    let command_report = retry_telegram_startup("setMyCommands", || {
+        configure_telegram_bot_commands(&telegram)
+    })
+    .await
+    .context("configure Telegram bot commands")?;
     readiness_checks.push(ReadinessCheck::ok(
         "telegram_commands",
         format!(
@@ -4837,8 +4866,7 @@ async fn start_runtime_workers(
         let webhook_setup = webhook_setup_from_config(&config.bot.webhook)
             .context("load Telegram webhook certificate")?;
         let webhook_startup = TelegramWebhookSetupClient::new(bot_key.to_owned(), telegram.clone());
-        webhook_startup
-            .set_webhook(&webhook_setup)
+        retry_telegram_startup("setWebhook", || webhook_startup.set_webhook(&webhook_setup))
             .await
             .map_err(|error| anyhow::anyhow!("set Telegram webhook: {error}"))?;
         let webhook_sender =
@@ -5884,6 +5912,33 @@ mod tests {
         let readiness = registry.readiness_check();
         assert_eq!(readiness.status, "error");
         assert!(readiness.detail.contains("group-worker"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn telegram_startup_requests_survive_short_network_failures() {
+        for (failures, expected, calls, seconds) in [
+            (0, Ok(1), 1, 0),
+            (2, Ok(3), 3, 3),
+            (9, Err("offline"), 5, 15),
+        ] {
+            let started = tokio::time::Instant::now();
+            let made = std::cell::Cell::new(0);
+            let result = super::retry_telegram_startup("getMe", || {
+                made.set(made.get() + 1);
+                let call = made.get();
+                async move {
+                    if call > failures {
+                        Ok(call)
+                    } else {
+                        Err("offline")
+                    }
+                }
+            })
+            .await;
+            assert_eq!(result, expected);
+            assert_eq!(made.get(), calls);
+            assert_eq!(started.elapsed().as_secs(), seconds);
+        }
     }
 
     #[tokio::test(start_paused = true)]
