@@ -23,6 +23,12 @@ post-deploy cleanup step. The protected release contract in `deploy/geta-deploy.
 includes runtime templates, database migrations and sandbox protocol/code inputs.
 A changed contract requires administrator review before another release.
 
+A rollback restores the image, not the schema. The previous release starts on a
+database that has migrations newer than its own and logs a warning. It still
+refuses a database whose history has an unknown migration between its own ones.
+Migrations must therefore keep the previous release working: add columns and
+tables in one release, and drop, rename or tighten them in a later one.
+
 The privileged Python sandbox is an administrator-managed dependency. Application
 CI does not build, publish or activate its replacement. An administrator must
 review and apply sandbox updates separately, using personal host access. Ordinary
