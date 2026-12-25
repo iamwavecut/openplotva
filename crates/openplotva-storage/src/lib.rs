@@ -8782,10 +8782,54 @@ async fn connect_critical_postgres(
 }
 
 /// Apply all pending SQLx migrations to an already connected Postgres pool.
+///
+/// A rollback starts the previous release on the schema of the newer one, so migrations newer
+/// than every embedded one are accepted. An unknown migration inside the embedded range means
+/// that the histories diverged, and it still fails.
 pub async fn run_migrations_on(pool: &PgPool) -> Result<(), StorageError> {
     let _guard = MIGRATION_RUN_LOCK.lock().await;
     bridge_existing_migration_history(pool).await?;
-    MIGRATOR.run(pool).await.map_err(StorageError::from)
+    // Checked before the run: a failed SQLx run keeps its advisory lock on the connection.
+    let unknown = unknown_applied_migrations(pool).await?;
+    let newest_known = MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or_default();
+    if unknown.is_empty() || unknown.iter().any(|version| *version <= newest_known) {
+        return MIGRATOR.run(pool).await.map_err(StorageError::from);
+    }
+    tracing::warn!(
+        ?unknown,
+        newest_known,
+        "database schema is newer than this release, starting on it as a rollback"
+    );
+    sqlx::migrate::Migrator {
+        migrations: MIGRATOR.migrations.clone(),
+        ignore_missing: true,
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(pool)
+    .await
+    .map_err(StorageError::from)
+}
+
+async fn unknown_applied_migrations(pool: &PgPool) -> Result<Vec<i64>, StorageError> {
+    let has_history: bool =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !has_history {
+        return Ok(Vec::new());
+    }
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    Ok(applied
+        .into_iter()
+        .filter(|version| !MIGRATOR.version_exists(*version))
+        .collect())
 }
 
 /// Drop `chat_history_entries` daily partitions older than `retention_days`,
@@ -9901,6 +9945,43 @@ mod tests {
         reader.rollback().await?;
         let dropped = super::drop_expired_chat_history_partitions(&pool, 1000).await?;
         assert!(dropped.contains(&expected), "retried drop: {dropped:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_rollback_starts_on_a_newer_schema_but_not_on_a_diverged_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(dsn) = std::env::var("OPENPLOTVA_TEST_POSTGRES_DSN") else {
+            return Ok(());
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await?;
+        super::run_migrations_on(&pool).await?;
+        let newest = super::MIGRATOR
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or_default();
+        const MARK: &str = "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES ($1, 'rollback test', TRUE, '\\x00', 0)";
+        sqlx::query(MARK).bind(newest + 1).execute(&pool).await?;
+        let newer = super::run_migrations_on(&pool).await;
+        sqlx::query(MARK).bind(-1_i64).execute(&pool).await?;
+        let diverged = super::run_migrations_on(&pool).await;
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE description = 'rollback test'")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+
+        newer?;
+        let diverged = diverged.expect_err("a gap in the history must stop the start");
+        assert!(
+            diverged
+                .to_string()
+                .contains("migration -1 was previously applied but is missing"),
+            "{diverged}"
+        );
         Ok(())
     }
 
