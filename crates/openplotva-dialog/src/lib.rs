@@ -2015,6 +2015,9 @@ fn starts_with_known_protocol(value: &str) -> bool {
         "<type:",
         "<tool_call",
         "<|tool_call",
+        "<tool_result",
+        "<action_call",
+        "<function_call",
     ]
     .into_iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -2196,6 +2199,11 @@ const REPLY_LEAK_MARKERS: &[&str] = &[
     "<tool_call",
     "<|tool_response",
     "<tool_response",
+    "<tool_result",
+    "<action_call",
+    "<action_calls",
+    "<function_call",
+    "<function_calls",
     "tool_request\n",
     "tool_result\n",
     "<chat_context",
@@ -2218,6 +2226,13 @@ const REPLY_LEAK_TAGS: &[&str] = &[
     "message_type",
     "attach_id",
     "call",
+    "tool_result",
+    "tool_name",
+    "action",
+    "action_call",
+    "action_calls",
+    "function_call",
+    "function_calls",
 ];
 
 #[must_use]
@@ -2327,9 +2342,23 @@ pub fn reply_has_residual_leak(value: &str) -> bool {
                         }))
             })
         });
+    let compact_tool_result_leak = outside_code.lines().any(|line| {
+        let Some(rest) = line.trim_start().strip_prefix("[tool:") else {
+            return false;
+        };
+        let Some((name, after)) = rest.split_once(']') else {
+            return false;
+        };
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && after.trim_start().starts_with('{')
+    });
     tool_envelope
         || self_instruction
         || gemma_call_syntax
+        || compact_tool_result_leak
         || REPLY_LEAK_MARKERS
             .iter()
             .any(|marker| lower.starts_with(marker))
@@ -3298,6 +3327,12 @@ fn is_recognized_tool_element(name: &str) -> bool {
         "tool"
             | "tool_call"
             | "tool_calls"
+            | "tool_result"
+            | "action"
+            | "action_call"
+            | "action_calls"
+            | "function_call"
+            | "function_calls"
             | "call_list"
             | "call_batch"
             | "call_name"
@@ -3307,7 +3342,9 @@ fn is_recognized_tool_element(name: &str) -> bool {
             | "arg"
             | "argument"
             | "param"
+            | "params"
             | "parameter"
+            | "parameters"
     ) || name.starts_with("tool:")
         || canonical_known_step(name).is_some()
 }
@@ -3546,6 +3583,22 @@ fn extract_content_tool_steps_raw(
     raw_content: &str,
 ) -> Result<(Vec<ToolStep>, ToolParseDecision), ToolParseError> {
     let raw_content = raw_content.trim();
+    // A hallucinated tool result (`<tool_result name="...">`) is a protocol leak,
+    // never a tool call to execute.
+    let lower_head = raw_content.to_ascii_lowercase();
+    if starts_with_xml_tag(&lower_head, "tool_result")
+        || starts_with_xml_tag(&lower_head, "tool_response")
+        || lower_head.starts_with("<|tool_response")
+    {
+        return Ok((
+            Vec::new(),
+            ToolParseDecision {
+                outcome: "none".to_owned(),
+                reason: "no_tool_call".to_owned(),
+                ..ToolParseDecision::default()
+            },
+        ));
+    }
     if let Some((steps, decision)) = detect_tool_steps_in(raw_content)? {
         let scanned = scan_xmlish_tool_steps(raw_content, 0);
         if scanned.len() > steps.len() {
@@ -3723,7 +3776,17 @@ fn scan_xmlish_tool_steps(raw: &str, depth: usize) -> Vec<ToolStep> {
         let direct = canonical_known_step(&name);
         let is_wrapper = matches!(
             lower.as_str(),
-            "call" | "tool" | "tool_call" | "tool_calls" | "call_list" | "call_batch"
+            "call"
+                | "tool"
+                | "tool_call"
+                | "tool_calls"
+                | "action"
+                | "action_call"
+                | "action_calls"
+                | "function_call"
+                | "function_calls"
+                | "call_list"
+                | "call_batch"
         );
         let names_its_tool = matches!(lower.as_str(), "call_name" | "tool_name" | "name");
         if !is_wrapper && direct.is_none() && !names_its_tool {
@@ -3810,7 +3873,15 @@ fn xmlish_wrapper_element_step(tag: &str, body: &str) -> Option<ToolStep> {
     {
         let arguments_body = xmlish_child_text(body, "arguments")
             .or_else(|| xmlish_child_text(body, "args"))
+            .or_else(|| xmlish_child_text(body, "parameters"))
+            .or_else(|| xmlish_child_text(body, "params"))
             .unwrap_or_else(|| body.to_owned());
+        let trimmed_args = arguments_body.trim();
+        if trimmed_args.starts_with('{')
+            && let Ok(parsed_args @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed_args)
+        {
+            return decode_tool_call_arguments(name, &parsed_args).ok();
+        }
         let mut arguments = xmlish_named_arg_children(&arguments_body);
         for key in INLINE_TOOL_ARG_KEYS {
             if let Some(value) = xmlish_child_text(&arguments_body, key) {
@@ -8101,5 +8172,48 @@ Combining the cards."#;
         assert!(is_protocol_sentinel_value(" CALL:draw_image "));
         assert!(is_protocol_sentinel_value(" DRAW_IMAGE "));
         assert!(!is_protocol_sentinel_value("обычный текст"));
+    }
+
+    #[test]
+    fn parses_action_call_function_calls_and_blocks_protocol_wrappers() -> Result<(), ToolParseError>
+    {
+        let action_call = "<action_call>\n<tool_name>web_search</tool_name>\n<parameters>\n{\"query\": \"погода завтра\"}\n</parameters>\n</action_call>";
+        let parsed = parse_assistant_content(action_call)?;
+        assert_eq!(parsed.tool_steps.len(), 1);
+        assert_eq!(parsed.tool_steps[0].step, STEP_WEB_SEARCH);
+        assert_eq!(parsed.tool_steps[0].query, "погода завтра");
+        assert!(parsed.text.is_empty());
+        assert!(!parsed.residual_protocol);
+
+        let function_calls = "<function_calls>\n  <call>\n    <name>run_python</name>\n    <arguments>\n      <code>\n      x = (1003 - 4) / 3\n      print(x)\n      </code>\n    </arguments>\n  </call>\n</function_calls>";
+        let parsed = parse_assistant_content(function_calls)?;
+        assert_eq!(parsed.tool_steps.len(), 1);
+        assert_eq!(parsed.tool_steps[0].step, STEP_RUN_PYTHON);
+        assert!(parsed.tool_steps[0].code.contains("x = (1003 - 4) / 3"));
+        assert!(parsed.text.is_empty());
+        assert!(!parsed.residual_protocol);
+
+        let nested_action = "<action>\n  <tool_call>\n    <name>understand_media</name>\n    <arguments>\n      <file_id>message_42_voice_1</file_id>\n    </arguments>\n  </tool_call>\n</action>";
+        let parsed = parse_assistant_content(nested_action)?;
+        assert_eq!(parsed.tool_steps.len(), 1);
+        assert_eq!(parsed.tool_steps[0].step, STEP_UNDERSTAND_MEDIA);
+        assert_eq!(parsed.tool_steps[0].file_id, "message_42_voice_1");
+        assert!(parsed.text.is_empty());
+        assert!(!parsed.residual_protocol);
+
+        for leaked in [
+            "<action_call>\n<tool_name>unknown_tool</tool_name>\n<parameters>{}</parameters>\n</action_call>",
+            "<function_calls>\n  <call>\n    <name>unknown_tool</name>\n  </call>\n</function_calls>",
+            "<action>\n  <tool_call><name>unknown_tool</name></tool_call>\n</action>",
+            "<tool_result name=\"draw_image\" ref=\"call-1-0\">\n  <output>{\"status\":\"scheduled\"}</output>\n</tool_result>",
+            "[tool:draw_image] {\"output\":{\"status\":\"scheduled\"}}",
+        ] {
+            let parsed = parse_assistant_content(leaked)?;
+            assert!(
+                parsed.residual_protocol && parsed.text.is_empty(),
+                "expected protocol leak rejection for: {leaked} (got {parsed:?})"
+            );
+        }
+        Ok(())
     }
 }

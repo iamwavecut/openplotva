@@ -6928,13 +6928,6 @@ fn format_stored_tool_response_message(
         return Ok(String::new());
     }
     let mut payload = serde_json::Map::new();
-    payload.insert("tool".to_owned(), Value::String(name.to_owned()));
-    if !tool_call.r#ref.trim().is_empty() {
-        payload.insert(
-            "ref".to_owned(),
-            Value::String(tool_call.r#ref.trim().to_owned()),
-        );
-    }
     // The script is the artifact the model edits on a follow-up request.
     if name == openplotva_dialog::STEP_RUN_PYTHON
         && let Some(code) = tool_call
@@ -6950,20 +6943,7 @@ fn format_stored_tool_response_message(
         payload.insert("output".to_owned(), output);
     }
     let encoded = serde_json::to_string(&payload)?;
-
-    let mut out = String::new();
-    out.push_str("<tool_result name=\"");
-    out.push_str(&xml_attr(name));
-    out.push('"');
-    if !tool_call.r#ref.trim().is_empty() {
-        out.push_str(" ref=\"");
-        out.push_str(&xml_attr(&tool_call.r#ref));
-        out.push('"');
-    }
-    out.push_str(">\n  <output>");
-    out.push_str(&xml_text(&encoded));
-    out.push_str("</output>\n</tool_result>");
-    Ok(out)
+    Ok(format!("[tool:{name}] {encoded}"))
 }
 
 #[must_use]
@@ -7162,24 +7142,6 @@ fn xml_text(value: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn xml_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.trim().chars() {
-        match ch {
-            '"' => out.push_str("&#34;"),
-            '\'' => out.push_str("&#39;"),
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\t' => out.push_str("&#x9;"),
-            '\n' => out.push_str("&#xA;"),
-            '\r' => out.push_str("&#xD;"),
             _ => out.push(ch),
         }
     }
@@ -11472,7 +11434,8 @@ mod tests {
         let messages = build_initial_messages_with_options(&input, &history, true)?;
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, "user");
-        assert!(messages[1].content.contains("<tool_result"));
+        assert!(messages[1].content.contains("[tool:"));
+        assert!(!messages[1].content.contains("<tool_result"));
         assert!(messages[1].content.contains("(ты):"));
         assert!(messages[1].content.contains("делаю"));
         assert!(messages[1].content.contains("а теперь напиши рассказ"));
@@ -11513,10 +11476,13 @@ mod tests {
         };
 
         let rendered = format_stored_tool_response_message(&response("run_python"))?;
+        assert!(rendered.starts_with("[tool:run_python] "));
+        assert!(!rendered.contains("<tool_result"));
         assert!(rendered.contains(r#""code":"plt.bar([1], [2])\nplt.savefig('a.png')""#));
         assert!(rendered.find("\"code\"") < rendered.find("\"output\""));
 
         let other = format_stored_tool_response_message(&response("web_search"))?;
+        assert!(other.starts_with("[tool:web_search] "));
         assert!(!other.contains("plt.bar"));
         Ok(())
     }

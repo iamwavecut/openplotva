@@ -37,6 +37,14 @@ const TRANSCRIPT_SCAFFOLDING_TAGS: &[&str] = &[
     "last_message",
     "message_type",
     "to_user",
+    "tool_call",
+    "tool_calls",
+    "tool_result",
+    "tool_name",
+    "action_call",
+    "action_calls",
+    "function_call",
+    "function_calls",
 ];
 
 // `<message>` alone is plausible prose; only the rendered history element with
@@ -503,6 +511,16 @@ fn has_compact_transcript_header(text: &str) -> bool {
 
 fn line_has_compact_transcript_header(line: &str) -> bool {
     let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[tool:") {
+        let Some((name, after)) = rest.split_once(']') else {
+            return false;
+        };
+        return !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && after.trim_start().starts_with('{');
+    }
     if let Some(rest) = trimmed.strip_prefix("[#") {
         let Some((id_and_meta, after)) = rest.split_once(']') else {
             return false;
@@ -789,7 +807,7 @@ mod tests {
             guard.detect("```xml\n<system_contract>\n<identity>Ты — собеседник</identity>"),
             Some(DialogLeak::Prompt)
         );
-        // Compact transcript headers copied into a single-line reply.
+        // Compact transcript headers and tool-result history lines copied into a reply.
         assert_eq!(
             guard.detect(
                 "[#13648383 2026-12-26 23:34] Плотва (ты): Сразу видно — фокус на результат!"
@@ -804,9 +822,30 @@ mod tests {
             guard.detect("#200993 15:29 ↩ #200992 Иван: ну ты и эстет"),
             Some(DialogLeak::Transcript)
         );
+        assert_eq!(
+            guard.detect(r#"[tool:draw_image] {"output":{"status":"scheduled"}}"#),
+            Some(DialogLeak::Transcript)
+        );
+        assert_eq!(
+            guard.detect(
+                "<action_call>\n<tool_name>web_search</tool_name>\n<parameters>\n{\"query\": \"test\"}\n</parameters>\n</action_call>"
+            ),
+            Some(DialogLeak::Transcript)
+        );
+        assert_eq!(
+            guard.detect(
+                "<function_calls>\n  <call>\n    <name>run_python</name>\n  </call>\n</function_calls>"
+            ),
+            Some(DialogLeak::Transcript)
+        );
+        assert_eq!(
+            guard.detect("<tool_result name=\"draw_image\"><output>{}</output></tool_result>"),
+            Some(DialogLeak::Transcript)
+        );
         // Ordinary chat messages with numbers, hashes, or times stay untouched.
         assert_eq!(guard.detect("Тикет #42 посмотрим в 15:30, ок?"), None);
         assert_eq!(guard.detect("[#1] это просто первый пункт списка"), None);
+        assert_eq!(guard.detect("про action_call я не в курсе"), None);
     }
 
     #[test]
