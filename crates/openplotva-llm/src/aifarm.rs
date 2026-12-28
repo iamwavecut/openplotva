@@ -17,7 +17,9 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
-use openplotva_core::{ChatAttachment, ChatMessageMeta};
+use openplotva_core::ChatAttachment;
+#[cfg(test)]
+use openplotva_core::ChatMessageMeta;
 use openplotva_dialog::{
     ChatStepOutput, ChatStepRequest, ChatStepToolCall, DEFAULT_CONTEXT_HISTORY_LIMIT, DialogInput,
     DialogSampling, DialogTraceArtifacts, DialogTraceError, DialogTraceUsage, HistoryMessage,
@@ -4671,12 +4673,17 @@ fn build_initial_messages(
             messages.push(message);
         }
     }
+    let context_index = current_index.unwrap_or(messages.len());
+    let has_history = context_index > 1;
+    if has_history && let Some(first_history) = messages.get_mut(1) {
+        first_history.content = format!("История чата:\n{}", first_history.content);
+    }
     let context = ChatMessage {
         role: "user".to_owned(),
         content: build_runtime_context(input),
         ..ChatMessage::default()
     };
-    messages.insert(current_index.unwrap_or(messages.len()), context);
+    messages.insert(context_index, context);
     if let Some(note) = render_resample_note(input, prompts)? {
         append_resample_note(&mut messages, &note);
     }
@@ -4685,9 +4692,14 @@ fn build_initial_messages(
         ..ChatMessage::default()
     };
     let mut parts = Vec::new();
-    for message in messages.drain(1..) {
+    let history_items = context_index.saturating_sub(1);
+    for (idx, message) in messages.drain(1..).enumerate() {
         if !packet.content.is_empty() {
-            packet.content.push_str("\n\n");
+            if idx < history_items {
+                packet.content.push('\n');
+            } else {
+                packet.content.push_str("\n\n");
+            }
         }
         packet.content.push_str(&message.content);
         if message.content_parts.is_empty() {
@@ -6539,11 +6551,16 @@ pub fn build_runtime_context(input: &DialogInput) -> String {
             &format_timestamp(current_datetime),
         );
     }
-    write_text_element(
-        &mut out,
-        "mood",
-        &fallback_string(&input.persona.mood, "neutral"),
-    );
+    let raw_mood = fallback_string(&input.persona.mood, "neutral");
+    write_text_element(&mut out, "mood", &format_mood_instruction(&raw_mood));
+    let profanity_note = if !input.persona.profanity {
+        "Без мата и грубых ругательств — оставайся живой и острой, но без обсценной лексики."
+    } else if raw_mood.eq_ignore_ascii_case("explicit_raw") {
+        "Мат и жёсткие выражения разрешены и естественны к месту."
+    } else {
+        "Допустимы разговорная резкость и мат к месту."
+    };
+    write_text_element(&mut out, "profanity", profanity_note);
     write_runtime_persona(&mut out, input);
     let shield = input.shield_context.trim();
     if !shield.is_empty() {
@@ -6568,11 +6585,25 @@ fn write_runtime_persona(out: &mut String, input: &DialogInput) {
     write_daily_persona_accent(out, persona);
 }
 
+fn format_mood_instruction(mood: &str) -> String {
+    let trimmed = mood.trim();
+    if trimmed.eq_ignore_ascii_case("explicit_raw") {
+        return "Дерзкий режим: бей коротко, едко и прямо в лоб — как острый на язык завсегдатай в чате. Сухой стёб, подколы за противоречия и глупости, чёрный юмор, никакого политеса, сочувственного тона, поучений и вежливых оговорок. На короткий выпад отвечай одной хлёсткой фразой.".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("friendly") {
+        return "Тёплый режим: общайся по-свойски, легко и живо, как близкий друг в чате. Нормально подшутить и поддержать, без слащавости, дежурных комплиментов и канцелярита.".to_owned();
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("neutral") {
+        return "Обычный живой режим: общайся свободно и на равных, как обычный человек из чата — с иронией, своим мнением и без официоза, вежливых обёрток и энциклопедического тона.".to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn write_daily_persona_accent(out: &mut String, persona: &openplotva_dialog::DailyPersona) {
     let name = persona.name.trim();
     // Surface the speech-style `tone` as the accent, not the behavioural `boundaries`:
-    // tone distinguishes the day with a light vocal tint, whereas boundaries reads as
-    // "what the character does" and pushes role-play into the answer itself.
+    // tone distinguishes the day with a lively vocal tint, whereas boundaries reads as
+    // "what the character does" and pushes theatrical role-play into the answer itself.
     let accent = persona.tone.trim();
     if name.is_empty() && accent.is_empty() {
         return;
@@ -6583,7 +6614,7 @@ fn write_daily_persona_accent(out: &mut String, persona: &openplotva_dialog::Dai
     write_inline_text_element(
         out,
         "instruction",
-        "Слабая дневная окраска голоса. Возьми максимум одну мелкую чёрточку манеры и часто игнорируй её; отвечай по сути обычными словами, без отыгрыша роли.",
+        "Лёгкий оттенок интонации и манеры речи поверх обычного голоса Плотвы. Не переводи тему разговора на лор, профессию или реквизит персонажа и не вставляй штампы насильно; если к теме не клеится — отвечай просто своим живым голосом.",
     );
     out.push('\n');
     if !name.is_empty() {
@@ -6938,184 +6969,181 @@ fn format_stored_tool_response_message(
 #[must_use]
 pub fn format_message_body(turn: &HistoryMessage) -> String {
     let mut out = String::new();
-    let (tag, speaker_tag) = message_body_tags(&turn.role);
-    write_message_start(&mut out, tag, turn);
-    write_reply_element(&mut out, turn);
-    write_speaker_element(&mut out, speaker_tag, &turn.name, &turn.meta);
-    write_message_meta_elements(&mut out, &turn.meta);
-    write_message_text_elements(&mut out, &turn.original_text, &turn.text);
-    write_attachment_elements(&mut out, turn);
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
+    write_compact_header(&mut out, turn);
+    write_compact_speaker(&mut out, turn);
+    out.push(':');
+    write_compact_content(&mut out, turn);
     out.trim().to_owned()
 }
 
-fn message_body_tags(role: &str) -> (&'static str, &'static str) {
-    if role == ROLE_MODEL {
-        return ("assistant_message", "assistant");
-    }
-    ("message", "user")
-}
-
-fn write_message_start(out: &mut String, tag: &str, turn: &HistoryMessage) {
-    out.push('<');
-    out.push_str(tag);
+fn write_compact_header(out: &mut String, turn: &HistoryMessage) {
+    let mut header = Vec::new();
     if turn.message_id != 0 {
-        write_int_attr(out, "id", i64::from(turn.message_id));
+        header.push(format!("#{}", turn.message_id));
     }
     if turn.thread_id != 0 {
-        write_int_attr(out, "thread_id", i64::from(turn.thread_id));
+        header.push(format!("thread:{}", turn.thread_id));
     }
     if let Some(timestamp) = turn.timestamp {
-        out.push_str(" timestamp=\"");
-        out.push_str(&format_timestamp(timestamp));
-        out.push('"');
+        header.push(format_compact_timestamp(timestamp));
+    }
+    if turn.reply_to_id != 0 || !turn.reply_to_name.trim().is_empty() {
+        let mut reply = String::from("↩");
+        if turn.reply_to_id != 0 {
+            let _ = write!(reply, " #{}", turn.reply_to_id);
+        }
+        let reply_user = turn.reply_to_name.trim();
+        if !reply_user.is_empty() {
+            reply.push(' ');
+            reply.push_str(reply_user);
+        }
+        header.push(reply);
+    }
+    if !header.is_empty() {
+        out.push('[');
+        out.push_str(&header.join(" "));
+        out.push_str("] ");
+    }
+}
+
+fn write_compact_speaker(out: &mut String, turn: &HistoryMessage) {
+    let is_bot = turn.role == ROLE_MODEL;
+    let name = turn.name.trim();
+    if name.is_empty() {
+        out.push_str(if is_bot { "Плотва" } else { "user" });
+    } else {
+        out.push_str(name);
+    }
+
+    if is_bot {
+        out.push_str(" (ты)");
+        return;
+    }
+
+    let mut details = Vec::new();
+    let username = turn.meta.sender_username.trim().trim_start_matches('@');
+    if !username.is_empty() {
+        details.push(format!("@{username}"));
     }
     if turn.user_id != 0 {
-        write_int_attr(out, "user_id", turn.user_id);
+        details.push(format!("uid:{}", turn.user_id));
     }
-    out.push_str(">\n");
-}
-
-fn write_reply_element(out: &mut String, turn: &HistoryMessage) {
-    if turn.reply_to_id == 0 && turn.reply_to_name.trim().is_empty() {
-        return;
+    let sender_type = turn.meta.sender_type.trim();
+    if !sender_type.is_empty() && sender_type != "user" {
+        details.push(format!("type:{sender_type}"));
     }
-    out.push_str("  <reply");
-    if turn.reply_to_id != 0 {
-        write_int_attr(out, "to_id", i64::from(turn.reply_to_id));
-    }
-    out.push('>');
-    if !turn.reply_to_name.trim().is_empty() {
-        write_inline_text_element(out, "to_user", &turn.reply_to_name);
-    }
-    out.push_str("</reply>\n");
-}
-
-fn write_speaker_element(out: &mut String, tag: &str, sender: &str, meta: &ChatMessageMeta) {
-    out.push_str("  <");
-    out.push_str(tag);
-    if !meta.sender_username.trim().is_empty() {
-        out.push_str(" username=\"");
-        out.push_str(&xml_attr(&meta.sender_username));
-        out.push('"');
-    }
-    if !meta.sender_type.is_empty() {
-        out.push_str(" type=\"");
-        out.push_str(&xml_attr(&meta.sender_type));
-        out.push('"');
-    }
-    let sender = sender.trim();
-    if !sender.is_empty() {
-        out.push('>');
-        out.push_str(&xml_text(sender));
-        out.push_str("</");
-        out.push_str(tag);
-        out.push_str(">\n");
-        return;
-    }
-    out.push_str("></");
-    out.push_str(tag);
-    out.push_str(">\n");
-}
-
-fn write_message_meta_elements(out: &mut String, meta: &ChatMessageMeta) {
-    if !meta.annotation.is_empty() {
-        write_text_element(out, "annotation", &meta.annotation);
-    }
-    if !meta.message_type.is_empty() {
-        write_text_element(out, "message_type", &meta.message_type);
-    }
-    if !meta.vision_description.is_empty() {
-        write_text_element(out, "vision_description", &meta.vision_description);
+    if !details.is_empty() {
+        out.push_str(" (");
+        out.push_str(&details.join(", "));
+        out.push(')');
     }
 }
 
-fn write_message_text_elements(out: &mut String, original: &str, text: &str) {
-    let trimmed_original = original.trim();
-    let trimmed_text = text.trim();
-    if !trimmed_original.is_empty() && trimmed_original != trimmed_text {
-        write_text_element(out, "original", original);
-    }
+fn write_compact_content(out: &mut String, turn: &HistoryMessage) {
+    let trimmed_text = turn.text.trim();
+    let trimmed_original = turn.original_text.trim();
+    let annotation = turn.meta.annotation.trim();
+    let vision = turn.meta.vision_description.trim();
+
+    let mut has_inline = false;
     if !trimmed_text.is_empty() {
-        write_text_element(out, "text", text);
-        return;
+        out.push(' ');
+        out.push_str(trimmed_text);
+        has_inline = true;
     }
-    out.push_str("  <no_text></no_text>\n");
+    if !annotation.is_empty() {
+        out.push_str(" [note: ");
+        out.push_str(annotation);
+        out.push(']');
+        has_inline = true;
+    }
+    if !turn.meta.attachments.is_empty() {
+        let mut media_index = 0;
+        for attachment in &turn.meta.attachments {
+            out.push(' ');
+            media_index = write_compact_attachment(out, turn.message_id, media_index, attachment);
+        }
+        has_inline = true;
+    }
+    if !trimmed_original.is_empty() && trimmed_original != trimmed_text {
+        out.push_str("\n  [original: ");
+        out.push_str(trimmed_original);
+        out.push(']');
+        has_inline = true;
+    }
+    if !vision.is_empty() {
+        out.push_str("\n  [vision: ");
+        out.push_str(vision);
+        out.push(']');
+        has_inline = true;
+    }
+    if !has_inline {
+        let msg_type = turn.meta.message_type.trim();
+        if !msg_type.is_empty() && msg_type != "text" {
+            out.push_str(" [");
+            out.push_str(msg_type);
+            out.push(']');
+        } else {
+            out.push_str(" [empty]");
+        }
+    }
 }
 
-fn write_attachment_elements(out: &mut String, turn: &HistoryMessage) {
-    if turn.meta.attachments.is_empty() {
-        return;
-    }
-    out.push_str("  <attachments>\n");
-    let mut media_index = 0;
-    for attachment in &turn.meta.attachments {
-        media_index = write_attachment_element(out, turn.message_id, media_index, attachment);
-    }
-    out.push_str("  </attachments>\n");
-}
-
-fn write_attachment_element(
+fn write_compact_attachment(
     out: &mut String,
     message_id: i32,
-    media_index: i32,
+    mut media_index: i32,
     attachment: &ChatAttachment,
 ) -> i32 {
-    let mut media_index = media_index;
     let kind = attachment.kind.trim();
-    out.push_str("    <attachment");
-    if !kind.is_empty() {
-        write_string_attr(out, "kind", kind);
+    let label = if kind.is_empty() { "file" } else { kind };
+    out.push('[');
+    out.push_str(label);
+
+    let file_unique_id = attachment.file_unique_id.trim();
+    if !file_unique_id.is_empty() {
+        if matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "image" | "video" | "animation" | "video_note"
+        ) {
+            media_index += 1;
+            if message_id > 0 {
+                out.push_str(" file_id=");
+                write_vision_attachment_handle(out, message_id, kind, media_index);
+            }
+            out.push_str(" file_unique_id=");
+            out.push_str(file_unique_id);
+        } else {
+            out.push_str(" file_id=");
+            out.push_str(file_unique_id);
+        }
     }
     if !attachment.source.trim().is_empty() {
-        write_string_attr(out, "source", &attachment.source);
+        out.push_str(" source=");
+        out.push_str(attachment.source.trim());
     }
     if !attachment.media_group_id.trim().is_empty() {
-        write_string_attr(out, "media_group_id", &attachment.media_group_id);
+        out.push_str(" media_group_id=");
+        out.push_str(attachment.media_group_id.trim());
     }
-    out.push('>');
-    media_index = write_attachment_file_id(
-        out,
-        message_id,
-        media_index,
-        kind,
-        &attachment.file_unique_id,
-    );
     if !attachment.content.trim().is_empty() {
-        write_inline_text_element(out, "content", &attachment.content);
+        out.push_str(" content=");
+        out.push_str(attachment.content.trim());
     }
-    out.push_str("</attachment>\n");
+    out.push(']');
     media_index
 }
 
-fn write_attachment_file_id(
-    out: &mut String,
-    message_id: i32,
-    media_index: i32,
-    kind: &str,
-    file_unique_id: &str,
-) -> i32 {
-    let file_unique_id = file_unique_id.trim();
-    if file_unique_id.is_empty() {
-        return media_index;
-    }
-    if !matches!(
-        kind.to_ascii_lowercase().as_str(),
-        "image" | "video" | "animation" | "video_note"
-    ) {
-        write_inline_text_element(out, "file_id", file_unique_id);
-        return media_index;
-    }
-    let media_index = media_index + 1;
-    if message_id > 0 {
-        out.push_str("<file_id>");
-        write_vision_attachment_handle(out, message_id, kind, media_index);
-        out.push_str("</file_id>");
-    }
-    write_inline_text_element(out, "file_unique_id", file_unique_id);
-    media_index
+fn format_compact_timestamp(timestamp: OffsetDateTime) -> String {
+    let utc = timestamp.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute()
+    )
 }
 
 fn fallback_string(value: &str, fallback: &str) -> String {
@@ -7156,22 +7184,6 @@ fn xml_attr(value: &str) -> String {
         }
     }
     out
-}
-
-fn write_int_attr(out: &mut String, name: &str, value: i64) {
-    out.push(' ');
-    out.push_str(name);
-    out.push_str("=\"");
-    let _ = write!(out, "{value}");
-    out.push('"');
-}
-
-fn write_string_attr(out: &mut String, name: &str, value: &str) {
-    out.push(' ');
-    out.push_str(name);
-    out.push_str("=\"");
-    out.push_str(&xml_attr(value));
-    out.push('"');
 }
 
 fn write_text_element(out: &mut String, name: &str, value: &str) {
@@ -9225,16 +9237,13 @@ mod tests {
                 .clone()
         };
         assert!(
-            packet(&input)
-                .contains("Не начинай ответ со слов своих недавних реплик: ну ты и; да ты что\"")
+            packet(&input).contains("(Не начинай ответ так же, как недавно: ну ты и; да ты что)")
         );
         input.persona.custom_persona = "Ученица".into();
         let custom = packet(&input);
-        assert!(custom.contains("короткой вводной отбивки\">"));
-        assert!(!custom.contains("недавних реплик:"));
-        assert!(
-            custom.contains("</last_message>\n\nФормат ответа в чате обязателен при любой роли.")
-        );
+        assert!(custom.contains("Ответь на последнее сообщение:"));
+        assert!(!custom.contains("как недавно:"));
+        assert!(!custom.contains("Формат ответа в чате обязателен"));
     }
 
     #[test]
@@ -9311,7 +9320,7 @@ mod tests {
 
         // The rendered contract, tag-less as the Telegram sanitizer would send it.
         assert!(
-            failure("Ты — собеседник в живом Telegram-чате, а персонаж — только окраска твоего голоса; это не тикетная система.")
+            failure("Ты — Плотва (женский род, если роль не задаёт иное), своя в этом Telegram-чате, а не бот-помощник и не википедия.")
                 .contains("copied prompt context text")
         );
         // The custom persona from the runtime context message.
@@ -9362,7 +9371,7 @@ mod tests {
         );
         assert!(
             check(
-                "Ты — собеседник в живом Telegram-чате, а персонаж — только окраска твоего голоса.",
+                "Ты — Плотва (женский род, если роль не задаёт иное), своя в этом Telegram-чате, а не бот-помощник и не википедия.",
                 ""
             )
             .is_some()
@@ -9605,9 +9614,9 @@ mod tests {
     fn native_system_prompt_does_not_duplicate_function_schemas() -> Result<(), AifarmMessageError>
     {
         let prompt = build_system_prompt_with_tool_prompt(&base_input(), ToolPromptMode::Native)?;
-        assert!(prompt.contains("собеседник в живом Telegram-чате"));
+        assert!(prompt.contains("своя в этом Telegram-чате"));
         assert!(prompt.contains("native tool_calls по JSON-схемам"));
-        assert!(prompt.contains("видео YouTube через youtube_summary, остальное через crawl_url"));
+        assert!(prompt.contains("YouTube → youtube_summary; любая другая ссылка → crawl_url"));
         assert!(!prompt.contains("<tools>"));
         assert!(!prompt.contains("<arg name="));
         assert!(!prompt.contains("<search_citations>"));
@@ -9639,14 +9648,18 @@ mod tests {
             .split_once("<chat_context>")
             .expect("runtime context");
         assert!(history.contains("earlier text"));
-        assert!(tail.contains("<last_message"));
+        assert!(tail.contains("Ответь на последнее сообщение:"));
         assert!(tail.contains("current question"));
         assert_eq!(packet.content.matches("<chat_context>").count(), 1);
         assert_eq!(packet.content_parts.len(), 4);
         assert!(packet.content_parts[0].text.contains("earlier text"));
         assert!(packet.content_parts[1].text.starts_with("<chat_context>"));
         assert_eq!(packet.content_parts[2].part_type, "image_url");
-        assert!(packet.content_parts[3].text.contains("<last_message"));
+        assert!(
+            packet.content_parts[3]
+                .text
+                .contains("Ответь на последнее сообщение:")
+        );
         input.timestamp = Some(at(13, 5));
         input.user.full_name = "Another user".into();
         input.reference_context = vec!["new memory".into()];
@@ -9687,13 +9700,12 @@ mod tests {
 
         assert!(prompt.contains("<base_voice>"));
         assert!(prompt.contains("<persona_layers>"));
-        assert!(prompt.contains("не услужливость"));
-        assert!(prompt.contains("Не ставь имя или ник собеседника в начало реплики"));
-        assert!(prompt.contains("не больше одной черты"));
+        assert!(prompt.contains("Никакой услужливости"));
+        assert!(prompt.contains("имени собеседника в начале"));
         assert!(prompt.contains("custom_persona"));
         assert!(prompt.contains("daily_persona_accent"));
-        assert!(prompt.contains("Пиши от первого лица во всех сообщениях чата"));
-        assert!(prompt.contains("В дословных цитатах и коде точно воспроизводи все знаки."));
+        assert!(prompt.contains("Пиши строго от первого лица во всех сообщениях чата"));
+        assert!(prompt.contains("В коде и дословных цитатах точно сохраняй все знаки"));
         Ok(())
     }
 
@@ -9788,7 +9800,7 @@ mod tests {
         assert!(context.contains("<name>Daily Persona</name>"));
         // The accent is the speech-style `tone`, not the behavioural `boundaries`.
         assert!(context.contains("<accent>Daily tone</accent>"));
-        assert!(context.contains("Слабая дневная окраска"));
+        assert!(context.contains("Лёгкий оттенок интонации"));
         assert!(!context.contains("Daily boundaries"));
         assert!(!context.contains("Daily background"));
         assert!(!context.contains("<hint>"));
@@ -11328,12 +11340,8 @@ mod tests {
             ..HistoryMessage::default()
         });
 
-        assert!(body.contains(
-            r#"<message id="10" thread_id="7" timestamp="2026-05-01T11:59:00Z" user_id="77">"#
-        ));
-        assert!(body.contains(r#"<user username="bob" type="user">Bob</user>"#));
-        assert!(body.contains(r#"<reply to_id="9"><to_user>Alice</to_user></reply>"#));
-        assert!(body.contains("user_id=\"77\""));
+        assert!(body.contains("[#10 thread:7 2026-05-01 11:59 ↩ #9 Alice]"));
+        assert!(body.contains("Bob (@bob, uid:77): Я отвечал на сообщение Алисы"));
         assert!(!body.contains("sender_id"));
     }
 
@@ -11365,10 +11373,35 @@ mod tests {
             ..HistoryMessage::default()
         });
 
-        assert!(body.contains("<file_id>message_11951604_image_1</file_id>"));
-        assert!(body.contains("<file_id>message_11951604_video_2</file_id>"));
-        assert!(body.contains("<file_unique_id>AQADexampleImg1</file_unique_id>"));
-        assert!(body.contains(r#"source="quoted" media_group_id="album-1""#));
+        assert!(body.contains("file_id=message_11951604_image_1"));
+        assert!(body.contains("file_id=message_11951604_video_2"));
+        assert!(body.contains("file_unique_id=AQADexampleImg1"));
+        assert!(body.contains("source=quoted media_group_id=album-1"));
+    }
+
+    #[test]
+    fn runtime_context_expands_mood_alignment_and_profanity() {
+        let mut input = base_input();
+        input.persona.mood = "explicit_raw".to_owned();
+        input.persona.profanity = true;
+        let rude_prof = build_runtime_context(&input);
+        assert!(rude_prof.contains("Дерзкий режим:"));
+        assert!(rude_prof.contains("<profanity>Мат и жёсткие выражения разрешены"));
+
+        input.persona.profanity = false;
+        let rude_clean = build_runtime_context(&input);
+        assert!(rude_clean.contains("<profanity>Без мата и грубых ругательств"));
+
+        input.persona.mood = "friendly".to_owned();
+        let friendly = build_runtime_context(&input);
+        assert!(friendly.contains("Тёплый режим:"));
+        assert!(friendly.contains("<profanity>Без мата и грубых ругательств"));
+
+        input.persona.mood = "neutral".to_owned();
+        input.persona.profanity = true;
+        let neutral = build_runtime_context(&input);
+        assert!(neutral.contains("Обычный живой режим:"));
+        assert!(neutral.contains("<profanity>Допустимы разговорная резкость и мат к месту."));
     }
 
     #[test]
@@ -11440,7 +11473,7 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, "user");
         assert!(messages[1].content.contains("<tool_result"));
-        assert!(messages[1].content.contains("<assistant_message"));
+        assert!(messages[1].content.contains("(ты):"));
         assert!(messages[1].content.contains("делаю"));
         assert!(messages[1].content.contains("а теперь напиши рассказ"));
 
@@ -11638,10 +11671,7 @@ mod tests {
         let prompt = &messages.last().expect("user message").content;
 
         assert!(prompt.contains("a heron steals a sandwich"), "{prompt}");
-        assert!(
-            prompt.contains("<file_id>message_40_video_1</file_id>"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("file_id=message_40_video_1"), "{prompt}");
         Ok(())
     }
 

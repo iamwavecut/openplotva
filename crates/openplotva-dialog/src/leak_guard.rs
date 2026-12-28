@@ -144,7 +144,10 @@ impl ReplyLeakGuard {
         if self.has_protected_shingle(&words) {
             return Some(DialogLeak::Prompt);
         }
-        if self.echoes_history(&words) || self.has_sender_labelled_lines(reply) {
+        if self.echoes_history(&words)
+            || self.has_sender_labelled_lines(reply)
+            || has_compact_transcript_header(&outside_code)
+        {
             return Some(DialogLeak::Transcript);
         }
         None
@@ -492,6 +495,55 @@ fn shingles(words: &[String], size: usize) -> impl Iterator<Item = u64> + '_ {
     words.windows(size).map(hash_words)
 }
 
+/// Detects echoed compact chat-transcript lines (`[#123 2026-12-26 23:34] Name (ты): ...`
+/// or `#200993 15:29 ↩ #200992 Name: ...`) so a single leaked history header triggers a retry.
+fn has_compact_transcript_header(text: &str) -> bool {
+    text.lines().any(line_has_compact_transcript_header)
+}
+
+fn line_has_compact_transcript_header(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[#") {
+        let Some((id_and_meta, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let digits = id_and_meta.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        let meta = &id_and_meta[digits..];
+        let has_transcript_meta = meta.contains("↩ #")
+            || meta.contains("thread:")
+            || contains_hhmm_token(meta)
+            || after.contains(" (ты):")
+            || after.contains("uid:");
+        return has_transcript_meta && after.contains(':');
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        let after = &rest[digits..];
+        if after.starts_with(' ') && after.contains("↩ #") && contains_hhmm_token(after) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_hhmm_token(text: &str) -> bool {
+    text.split_whitespace().any(|token| {
+        let bytes = token.as_bytes();
+        bytes.len() == 5
+            && bytes[2] == b':'
+            && bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[3].is_ascii_digit()
+            && bytes[4].is_ascii_digit()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +789,24 @@ mod tests {
             guard.detect("```xml\n<system_contract>\n<identity>Ты — собеседник</identity>"),
             Some(DialogLeak::Prompt)
         );
+        // Compact transcript headers copied into a single-line reply.
+        assert_eq!(
+            guard.detect(
+                "[#13648383 2026-12-26 23:34] Плотва (ты): Сразу видно — фокус на результат!"
+            ),
+            Some(DialogLeak::Transcript)
+        );
+        assert_eq!(
+            guard.detect("[#42 thread:40 ↩ #40] Alice (uid:42): привет"),
+            Some(DialogLeak::Transcript)
+        );
+        assert_eq!(
+            guard.detect("#200993 15:29 ↩ #200992 Иван: ну ты и эстет"),
+            Some(DialogLeak::Transcript)
+        );
+        // Ordinary chat messages with numbers, hashes, or times stay untouched.
+        assert_eq!(guard.detect("Тикет #42 посмотрим в 15:30, ок?"), None);
+        assert_eq!(guard.detect("[#1] это просто первый пункт списка"), None);
     }
 
     #[test]

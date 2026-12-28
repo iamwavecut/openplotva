@@ -621,13 +621,13 @@ mod tests {
         )?;
 
         assert!(rendered.contains("<system_contract>"));
-        assert!(rendered.contains("OpenAI tools доступны"));
+        assert!(rendered.contains("<tools_contract>"));
         assert!(!rendered.contains("<tools>"));
         assert!(rendered.contains("native tool_calls по JSON-схемам"));
         assert!(rendered.contains("<guest_mode>"));
         assert!(rendered.contains("<locale_policy>"));
         assert!(rendered.contains("Текст рядом с tool call не публикуется"));
-        assert!(rendered.contains("Финальный ответ через send_message не отправляй"));
+        assert!(rendered.contains("не повторяй send_message"));
         Ok(())
     }
 
@@ -645,10 +645,10 @@ mod tests {
             )
         };
         let rules = [
-            "Вызывай их только через native tool_calls, никогда не текстом ответа",
-            "никогда не пиши вызов инструмента текстом ответа",
-            "Tool call существует только как native-вызов",
-            "Ставь реакцию только native-вызовом react_to_message",
+            "Вызывай инструменты ТОЛЬКО через native tool_calls по JSON-схемам",
+            "Записанный текстом вызов ничего не выполняет",
+            "ОБЯЗАТЕЛЬНО вызови memory_manage ДО ответа",
+            "ВСЕГДА вызывай translate_text",
         ];
 
         let native = render_mode("native", true)?;
