@@ -2016,6 +2016,10 @@ fn starts_with_known_protocol(value: &str) -> bool {
         "<tool_call",
         "<|tool_call",
         "<tool_result",
+        "<tool_use",
+        "<use_tool",
+        "<call_tool",
+        "<invoke",
         "<action_call",
         "<function_call",
     ]
@@ -2200,6 +2204,10 @@ const REPLY_LEAK_MARKERS: &[&str] = &[
     "<|tool_response",
     "<tool_response",
     "<tool_result",
+    "<tool_use",
+    "<use_tool",
+    "<call_tool",
+    "<invoke",
     "<action_call",
     "<action_calls",
     "<function_call",
@@ -2228,6 +2236,10 @@ const REPLY_LEAK_TAGS: &[&str] = &[
     "call",
     "tool_result",
     "tool_name",
+    "tool_use",
+    "use_tool",
+    "call_tool",
+    "invoke",
     "action",
     "action_call",
     "action_calls",
@@ -2346,14 +2358,19 @@ pub fn reply_has_residual_leak(value: &str) -> bool {
         let Some(rest) = line.trim_start().strip_prefix("[tool:") else {
             return false;
         };
-        let Some((name, after)) = rest.split_once(']') else {
+        let name_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        if name_len == 0 {
             return false;
-        };
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && after.trim_start().starts_with('{')
+        }
+        let after_name = &rest[name_len..];
+        if let Some(after_bracket) = after_name.strip_prefix(']') {
+            let tail = after_bracket.trim_start();
+            return tail.is_empty() || tail.starts_with('{');
+        }
+        after_name.starts_with(char::is_whitespace) && after_name.trim_start().starts_with('{')
     });
     tool_envelope
         || self_instruction
@@ -3328,6 +3345,10 @@ fn is_recognized_tool_element(name: &str) -> bool {
             | "tool_call"
             | "tool_calls"
             | "tool_result"
+            | "tool_use"
+            | "use_tool"
+            | "call_tool"
+            | "invoke"
             | "action"
             | "action_call"
             | "action_calls"
@@ -3780,6 +3801,10 @@ fn scan_xmlish_tool_steps(raw: &str, depth: usize) -> Vec<ToolStep> {
                 | "tool"
                 | "tool_call"
                 | "tool_calls"
+                | "tool_use"
+                | "use_tool"
+                | "call_tool"
+                | "invoke"
                 | "action"
                 | "action_call"
                 | "action_calls"
@@ -8201,12 +8226,23 @@ Combining the cards."#;
         assert!(parsed.text.is_empty());
         assert!(!parsed.residual_protocol);
 
+        let use_tool = "<use_tool>\n  <name>react_to_message</name>\n  <arguments>\n    {\"chat_id\": \"3112\", \"emoji\": \"🤣\", \"message_id\": 3122}\n  </arguments>\n</use_tool>";
+        let parsed = parse_assistant_content(use_tool)?;
+        assert_eq!(parsed.tool_steps.len(), 1);
+        assert_eq!(parsed.tool_steps[0].step, STEP_REACT_TO_MESSAGE);
+        assert_eq!(parsed.tool_steps[0].emoji, "🤣");
+        assert!(parsed.text.is_empty());
+        assert!(!parsed.residual_protocol);
+
         for leaked in [
             "<action_call>\n<tool_name>unknown_tool</tool_name>\n<parameters>{}</parameters>\n</action_call>",
             "<function_calls>\n  <call>\n    <name>unknown_tool</name>\n  </call>\n</function_calls>",
             "<action>\n  <tool_call><name>unknown_tool</name></tool_call>\n</action>",
+            "<use_tool>\n  <name>unknown_tool</name>\n  <arguments>{}</arguments>\n</use_tool>",
+            "<tool_use><name>unknown_tool</name></tool_use>",
             "<tool_result name=\"draw_image\" ref=\"call-1-0\">\n  <output>{\"status\":\"scheduled\"}</output>\n</tool_result>",
             "[tool:draw_image] {\"output\":{\"status\":\"scheduled\"}}",
+            "[tool:draw_image {\"output\":{\"status\":\"scheduled\"}}",
         ] {
             let parsed = parse_assistant_content(leaked)?;
             assert!(

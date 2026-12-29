@@ -41,6 +41,10 @@ const TRANSCRIPT_SCAFFOLDING_TAGS: &[&str] = &[
     "tool_calls",
     "tool_result",
     "tool_name",
+    "tool_use",
+    "use_tool",
+    "call_tool",
+    "invoke",
     "action_call",
     "action_calls",
     "function_call",
@@ -503,63 +507,225 @@ fn shingles(words: &[String], size: usize) -> impl Iterator<Item = u64> + '_ {
     words.windows(size).map(hash_words)
 }
 
-/// Detects echoed compact chat-transcript lines (`[#123 2026-12-26 23:34] Name (ты): ...`
-/// or `#200993 15:29 ↩ #200992 Name: ...`) so a single leaked history header triggers a retry.
+/// Detects echoed compact chat-transcript lines (`[#123 2026-12-26 23:34] Name (ты): ...`,
+/// unclosed `[#123 thread:10 2026-12-29 07:07 ↩ #122 Name (ты): ...`, bracket-free
+/// `#200993 15:29 ↩ #200992 Name: ...`, `[tool:name] {...}`, speaker `(ты):`/`uid:` markers,
+/// and inline `[audio file_id=...]` attachment descriptors) so a single leaked history fragment
+/// triggers a retry.
 fn has_compact_transcript_header(text: &str) -> bool {
     text.lines().any(line_has_compact_transcript_header)
 }
 
+const TRANSCRIPT_MEDIA_HANDLE_PREFIXES: &[&str] = &[
+    "[image file_id=",
+    "[photo file_id=",
+    "[audio file_id=",
+    "[video file_id=",
+    "[voice file_id=",
+    "[document file_id=",
+    "[sticker file_id=",
+    "[animation file_id=",
+    "[video_note file_id=",
+];
+
 fn line_has_compact_transcript_header(line: &str) -> bool {
     let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("[tool:") {
-        let Some((name, after)) = rest.split_once(']') else {
-            return false;
-        };
-        return !name.is_empty()
-            && name
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && after.trim_start().starts_with('{');
+    let stripped = trimmed
+        .trim_start_matches(['>', '-', '*', '•', '«', '"', '\''])
+        .trim_start();
+    line_has_compact_tool_marker(stripped)
+        || line_has_compact_message_header(stripped)
+        || line_has_bot_self_speaker_prefix(stripped)
+        || line_has_transcript_uid_tag(trimmed)
+        || line_has_media_handle_tag(trimmed)
+}
+
+fn line_has_compact_tool_marker(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("[tool:") else {
+        return false;
+    };
+    let name_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    if name_len == 0 {
+        return false;
     }
-    if let Some(rest) = trimmed.strip_prefix("[#") {
-        let Some((id_and_meta, after)) = rest.split_once(']') else {
-            return false;
-        };
-        let digits = id_and_meta.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return false;
-        }
-        let meta = &id_and_meta[digits..];
-        let has_transcript_meta = meta.contains("↩ #")
-            || meta.contains("thread:")
-            || contains_hhmm_token(meta)
-            || after.contains(" (ты):")
-            || after.contains("uid:");
-        return has_transcript_meta && after.contains(':');
+    let after_name = &rest[name_len..];
+    if let Some(after_bracket) = after_name.strip_prefix(']') {
+        let tail = after_bracket.trim_start();
+        return tail.is_empty() || tail.starts_with('{');
     }
-    if let Some(rest) = trimmed.strip_prefix('#') {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return false;
-        }
-        let after = &rest[digits..];
-        if after.starts_with(' ') && after.contains("↩ #") && contains_hhmm_token(after) {
+    // Unclosed `[tool:draw_image {"output":...}`
+    after_name.starts_with(char::is_whitespace) && after_name.trim_start().starts_with('{')
+}
+
+fn line_has_compact_message_header(line: &str) -> bool {
+    let (has_open_bracket, rest) = if let Some(rest) = line.strip_prefix("[#") {
+        (true, rest)
+    } else if let Some(rest) = line.strip_prefix('#') {
+        (false, rest)
+    } else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let after_id = &rest[digits..];
+    let valid_boundary = after_id.starts_with(']') || after_id.starts_with(char::is_whitespace);
+    if !valid_boundary {
+        return false;
+    }
+    let (header, after_bracket, has_close_bracket) = match after_id.split_once(']') {
+        Some((header, after)) => (header, after, true),
+        None => (after_id, "", false),
+    };
+    let full_tail = after_id;
+    has_thread_token(header)
+        || has_reply_arrow_ref(header)
+        || has_iso_date_hhmm(header)
+        || has_bot_self_marker(full_tail)
+        || has_uid_token(full_tail)
+        || (has_open_bracket
+            && contains_hhmm_token(header)
+            && (has_close_bracket || has_header_colon(after_id)))
+        || (has_close_bracket && contains_hhmm_token(header) && has_header_colon(after_bracket))
+}
+
+fn line_has_bot_self_speaker_prefix(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let Some(idx) = lower.find(" (ты):") else {
+        return false;
+    };
+    let prefix = line[..idx].trim();
+    !prefix.is_empty() && prefix.chars().count() <= 48 && !prefix.contains(['.', '!', '?'])
+}
+
+fn line_has_transcript_uid_tag(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("uid:") {
+        let at = from + rel;
+        let after = &lower[at + 4..];
+        let has_digits = after.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        let before = &lower[..at];
+        let inside_sender_parens =
+            before.ends_with('(') || before.ends_with(", ") || before.ends_with(',');
+        if has_digits && inside_sender_parens {
             return true;
         }
+        from = at + 4;
+    }
+    false
+}
+
+fn line_has_media_handle_tag(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    TRANSCRIPT_MEDIA_HANDLE_PREFIXES
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+}
+
+fn has_thread_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.split_whitespace().any(|token| {
+        token
+            .strip_prefix("thread:")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn has_reply_arrow_ref(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(idx) = rest.find("↩ #") {
+        let after = &rest[idx + "↩ #".len()..];
+        if after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_iso_date_hhmm(text: &str) -> bool {
+    let mut prev_is_iso_date = false;
+    for token in text.split_whitespace() {
+        let clean = token.trim_matches(|ch: char| matches!(ch, '[' | ']' | ',' | ';'));
+        if prev_is_iso_date && is_hhmm_token(clean) {
+            return true;
+        }
+        prev_is_iso_date = is_iso_date_token(clean);
+    }
+    false
+}
+
+fn is_iso_date_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn has_bot_self_marker(text: &str) -> bool {
+    text.to_lowercase().contains(" (ты):")
+}
+
+fn has_uid_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("uid:") {
+        let at = from + rel;
+        if lower[at + 4..]
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        from = at + 4;
+    }
+    false
+}
+
+fn has_header_colon(text: &str) -> bool {
+    // Look for a colon that is not part of `HH:MM` or `thread:`.
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte != b':' {
+            continue;
+        }
+        let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+        let next_digit = bytes.get(idx + 1).is_some_and(u8::is_ascii_digit);
+        if prev_digit && next_digit {
+            continue;
+        }
+        if idx >= 6 && text[..idx].to_ascii_lowercase().ends_with("thread") {
+            continue;
+        }
+        return true;
     }
     false
 }
 
 fn contains_hhmm_token(text: &str) -> bool {
     text.split_whitespace().any(|token| {
-        let bytes = token.as_bytes();
-        bytes.len() == 5
-            && bytes[2] == b':'
-            && bytes[0].is_ascii_digit()
-            && bytes[1].is_ascii_digit()
-            && bytes[3].is_ascii_digit()
-            && bytes[4].is_ascii_digit()
+        let clean = token.trim_matches(|ch: char| matches!(ch, '[' | ']' | ',' | ';'));
+        is_hhmm_token(clean)
     })
+}
+
+fn is_hhmm_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 5
+        && bytes[2] == b':'
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes[4].is_ascii_digit()
 }
 
 #[cfg(test)]
@@ -807,45 +973,83 @@ mod tests {
             guard.detect("```xml\n<system_contract>\n<identity>Ты — собеседник</identity>"),
             Some(DialogLeak::Prompt)
         );
-        // Compact transcript headers and tool-result history lines copied into a reply.
-        assert_eq!(
-            guard.detect(
-                "[#13648383 2026-12-26 23:34] Плотва (ты): Сразу видно — фокус на результат!"
-            ),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect("[#42 thread:40 ↩ #40] Alice (uid:42): привет"),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect("#200993 15:29 ↩ #200992 Иван: ну ты и эстет"),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect(r#"[tool:draw_image] {"output":{"status":"scheduled"}}"#),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect(
-                "<action_call>\n<tool_name>web_search</tool_name>\n<parameters>\n{\"query\": \"test\"}\n</parameters>\n</action_call>"
-            ),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect(
-                "<function_calls>\n  <call>\n    <name>run_python</name>\n  </call>\n</function_calls>"
-            ),
-            Some(DialogLeak::Transcript)
-        );
-        assert_eq!(
-            guard.detect("<tool_result name=\"draw_image\"><output>{}</output></tool_result>"),
-            Some(DialogLeak::Transcript)
-        );
-        // Ordinary chat messages with numbers, hashes, or times stay untouched.
-        assert_eq!(guard.detect("Тикет #42 посмотрим в 15:30, ок?"), None);
-        assert_eq!(guard.detect("[#1] это просто первый пункт списка"), None);
-        assert_eq!(guard.detect("про action_call я не в курсе"), None);
+        // Compact transcript headers (closed, unclosed, missing `[`, missing `:`, quoted,
+        // multiline), tool-result lines, speaker metadata, media handles, and XML tool tags.
+        for leaked in [
+            "[#13648383 2026-12-26 23:34] Плотва (ты): Сразу видно — фокус на результат!",
+            "[#42 thread:40 ↩ #40] Alice (uid:42): привет",
+            "#200993 15:29 ↩ #200992 Иван: ну ты и эстет",
+            // Unclosed `]` observed in production.
+            "[#85729 thread:12 2026-12-29 07:07 ↩ #85727 Плотва (ты): Юрич, ты там за интригой следишь?",
+            "[#885516 thread:885474 2026-12-28 23:33 ↩ #885514 Плотва (ты): типичная реакция",
+            "[#422912 thread:422899 2026-12-29 01:13 ↩ #422911 Плотва (ты): Хватит мне тут загадки",
+            // Closed `]` without sender or colon observed in production.
+            "[#7029 thread:7019 2026-12-29 11:35 ↩ #7028 prod] ну спасибо, сразу видно",
+            "[#1197 thread:1175 2026-12-29 10:27 ↩ #1195 Плотва] мррр ты чё, сразу на выход?",
+            // Unclosed `]` with partial metadata variants.
+            "[#85729 2026-12-29 07:07 Плотва текст без двоеточия",
+            "[#85729 07:07 Плотва (ты): текст без даты",
+            "[#85729 07:07 Плотва: текст без скобки и даты",
+            "[#85729 07:07] текст без имени и двоеточия",
+            "[#85729] Плотва (ты): текст без времени",
+            "[#85729] Alice (@alice, uid:42): текст без времени",
+            // Missing opening `[` variants.
+            "#7029 thread:7019 2026-12-29 11:35 ↩ #7028 prod] ну спасибо",
+            "#85729 2026-12-29 07:07 просто текст",
+            "#85729 07:07] Плотва: текст",
+            // Quoted / bullet-prefixed / second-line header leaks.
+            "> [#85729 2026-12-29 07:07 Плотва (ты): цитата заголовка",
+            "- [#85729 thread:12 07:07] пункт списка с заголовком",
+            "Нормальная первая строка\n[#85729 2026-12-29 07:07 Плотва (ты): утечка на второй",
+            // Standalone bot self-marker or uid metadata without `[#id ...]`.
+            "Плотва (ты): ну и ладно, сама разберусь",
+            "Alice (@alice, uid:123456): привет",
+            "Bob (uid:99999): окей",
+            // Compact tool history lines (closed, bare, and unclosed).
+            r#"[tool:draw_image] {"output":{"status":"scheduled"}}"#,
+            r#"[tool:draw_image {"output":{"status":"scheduled"}}"#,
+            "[tool:web_search]",
+            // Inline attachment descriptors copied from compact transcript.
+            "Вот аудио [audio file_id=AgAD9bYAAtRQmUk source=quoted]",
+            "Глянь на фотку [image file_id=message_42_image_1",
+            "Стикер [sticker file_id=AgAD123]",
+            // Improvised XML tool wrappers.
+            "<action_call>\n<tool_name>web_search</tool_name>\n<parameters>\n{\"query\": \"test\"}\n</parameters>\n</action_call>",
+            "<function_calls>\n  <call>\n    <name>run_python</name>\n  </call>\n</function_calls>",
+            "<use_tool>\n  <name>react_to_message</name>\n  <arguments>{\"emoji\":\"🔥\"}</arguments>\n</use_tool>",
+            "<tool_use><name>web_search</name></tool_use>",
+            "<call_tool><name>web_search</name></call_tool>",
+            "<invoke name=\"web_search\"/>",
+            "<tool_result name=\"draw_image\"><output>{}</output></tool_result>",
+        ] {
+            assert_eq!(
+                guard.detect(leaked),
+                Some(DialogLeak::Transcript),
+                "expected transcript leak for: {leaked}"
+            );
+        }
+
+        // Ordinary chat messages with numbers, hashes, times, brackets, or prose stay untouched.
+        for benign in [
+            "Тикет #42 посмотрим в 15:30, ок?",
+            "#42 посмотрим в 15:30, ок?",
+            "[#1] это просто первый пункт списка",
+            "[#2] встреча в 15:30, не опаздывай",
+            "#2026 год начался бодро",
+            "Скажи (ты) мне честно, что думаешь?",
+            "Если это правда (а ты знаешь): я не удивлена",
+            "В Телеграме у картинки есть file_id, его хранит бот.",
+            "про use_tool и action_call я не в курсе",
+            "Мой uid — это просто число, не переживай",
+            "```text\n[#85729 thread:12 2026-12-29 07:07 ↩ #85727 Плотва (ты): пример\n```",
+            "Пример формата: <code>[audio file_id=abc]</code>",
+        ] {
+            assert_eq!(
+                guard.detect(benign),
+                None,
+                "unexpected leak false positive for: {benign}"
+            );
+        }
     }
 
     #[test]
