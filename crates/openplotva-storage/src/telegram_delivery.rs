@@ -2673,6 +2673,7 @@ mod tests {
                 ),
             }],
             members: vec![TelegramChatMemberProjection {
+                last_left_at: None,
                 version,
                 state: ChatMemberUpsert {
                     chat_id,

@@ -414,10 +414,12 @@ fn merge_member_projection(
     let key = (candidate.state.chat_id, candidate.state.user_id);
     match rows.remove(&key) {
         Some(current) if projection_is_newer(candidate.version, current.version) => {
+            candidate.last_left_at = candidate.last_left_at.max(current.last_left_at);
             merge_member_permissions(&mut candidate.state, current.state);
             rows.insert(key, candidate);
         }
-        Some(current) => {
+        Some(mut current) => {
+            current.last_left_at = current.last_left_at.max(candidate.last_left_at);
             rows.insert(key, current);
         }
         None => {
@@ -1804,6 +1806,13 @@ fn append_membership_projections(
             });
             batch.members.push(TelegramChatMemberProjection {
                 version,
+                last_left_at: if status.old_chat_member.is_member()
+                    && matches!(status.new_chat_member, TelegramChatMember::Left(_))
+                {
+                    OffsetDateTime::from_unix_timestamp(status.date).ok()
+                } else {
+                    None
+                },
                 state: crate::members::chat_member_state_upsert_from_telegram(
                     chat_id,
                     user_id,
@@ -1833,6 +1842,7 @@ fn append_membership_projections(
                     state: crate::members::user_state_from_telegram_user(user),
                 });
                 batch.members.push(TelegramChatMemberProjection {
+                    last_left_at: None,
                     version,
                     state: ChatMemberUpsert {
                         chat_id,
@@ -1854,6 +1864,7 @@ fn append_membership_projections(
                     state: crate::members::user_state_from_telegram_user(user),
                 });
                 batch.members.push(TelegramChatMemberProjection {
+                    last_left_at: OffsetDateTime::from_unix_timestamp(message.date).ok(),
                     version,
                     state: ChatMemberUpsert {
                         chat_id,
@@ -2635,6 +2646,45 @@ mod tests {
             prepared.deferred_projections.members[0].state.status,
             "member"
         );
+    }
+
+    #[test]
+    fn delayed_departures_keep_telegram_dates_for_both_update_paths() {
+        let status = br#"{"update_id":51,"chat_member":{"chat":{"id":-10042,"type":"supergroup","title":"Lab"},"from":{"id":42,"is_bot":false,"first_name":"Ada"},"date":1700000000,"old_chat_member":{"status":"member","user":{"id":77,"is_bot":false,"first_name":"Bob"}},"new_chat_member":{"status":"left","user":{"id":77,"is_bot":false,"first_name":"Bob"}}}}"#;
+        let service = br#"{"update_id":52,"message":{"message_id":3,"date":1700000001,"chat":{"id":-10043,"type":"supergroup","title":"Lab"},"from":{"id":42,"is_bot":false,"first_name":"Ada"},"left_chat_member":{"id":78,"is_bot":false,"first_name":"Eve"}}}"#;
+        let prepared = preprocess_batch(
+            &[
+                stream_entry(1_700_000_100_000, 0, 51, 1_700_000_100_000, status),
+                stream_entry(1_700_000_100_001, 0, 52, 1_700_000_100_001, service),
+            ],
+            123,
+        );
+        assert_eq!(
+            prepared.deferred_projections.members[0].last_left_at,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).ok()
+        );
+        assert_eq!(
+            prepared.immediate_projections.members[0].last_left_at,
+            OffsetDateTime::from_unix_timestamp(1_700_000_001).ok()
+        );
+    }
+
+    #[test]
+    fn unbanning_a_nonmember_is_not_a_departure() {
+        let payload = br#"{"update_id":53,"chat_member":{"chat":{"id":-10042,"type":"supergroup","title":"Lab"},"from":{"id":42,"is_bot":false,"first_name":"Ada"},"date":1700000000,"old_chat_member":{"status":"kicked","until_date":0,"user":{"id":77,"is_bot":false,"first_name":"Bob"}},"new_chat_member":{"status":"left","user":{"id":77,"is_bot":false,"first_name":"Bob"}}}}"#;
+        let prepared = preprocess_batch(
+            &[stream_entry(
+                1_700_000_100_000,
+                0,
+                53,
+                1_700_000_100_000,
+                payload,
+            )],
+            123,
+        );
+        let member = &prepared.deferred_projections.members[0];
+        assert_eq!(member.state.status, "left");
+        assert_eq!(member.last_left_at, None);
     }
 
     #[test]
