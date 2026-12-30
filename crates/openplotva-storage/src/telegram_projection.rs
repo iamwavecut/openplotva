@@ -879,6 +879,8 @@ pub struct TelegramChatProjection {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TelegramChatMemberProjection {
+    /// Telegram event time of the latest departure in this batch.
+    pub last_left_at: Option<OffsetDateTime>,
     pub version: TelegramProjectionVersion,
     pub state: ChatMemberUpsert,
 }
@@ -1414,6 +1416,31 @@ async fn write_members(
         )
         .execute(&mut **tx)
         .await?;
+    // Both online and deferred updates pass here. Store the event in the
+    // same transaction, independently of refreshes to the membership snapshot.
+    let mut chat_ids = Vec::new();
+    let mut user_ids = Vec::new();
+    let mut dates = Vec::new();
+    for row in rows {
+        if let Some(left_at) = row.last_left_at {
+            chat_ids.push(row.state.chat_id);
+            user_ids.push(row.state.user_id);
+            dates.push(left_at);
+        }
+    }
+    if !dates.is_empty() {
+        sqlx::query(
+            r#"INSERT INTO telegram_chat_departures (chat_id, user_id, last_left_at)
+               SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::timestamptz[])
+               ON CONFLICT (chat_id, user_id) DO UPDATE SET last_left_at = EXCLUDED.last_left_at
+               WHERE EXCLUDED.last_left_at > telegram_chat_departures.last_left_at"#,
+        )
+        .bind(chat_ids)
+        .bind(user_ids)
+        .bind(dates)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(result.rows_affected())
 }
 
@@ -1560,6 +1587,72 @@ mod tests {
         let batch = TelegramProjectionBatch::default();
         assert!(batch.is_empty());
         assert_eq!(batch.mutation_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn live_dialog_departures_survive_flush_replay_and_snapshot_refresh()
+    -> Result<(), Box<dyn Error>> {
+        let Some(pool) = migrated_test_pool().await? else {
+            return Ok(());
+        };
+        let suffix = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let bot_id = i64::try_from(suffix.rem_euclid(1_000_000_000))? + 10_000;
+        let user_id = bot_id + 1_000_000_000;
+        let chat_id = -(bot_id + 2_000_000_000);
+        let file = format!("departure-{suffix}");
+        let store = PostgresTelegramProjectionStore::new(pool.clone());
+        let members = crate::PostgresChatMemberStore::new(pool.clone());
+        let left_at = OffsetDateTime::now_utc().replace_nanosecond(0)? - Duration::minutes(2);
+        let mut batch = sample_batch(
+            bot_id,
+            user_id,
+            chat_id,
+            file.clone(),
+            left_at + Duration::minutes(1),
+            100,
+            "left",
+        );
+        batch.members[0].state.status = "left".to_owned();
+        batch.members[0].state.is_member = Some(false);
+        batch.members[0].last_left_at = Some(left_at);
+        store.stage_projection_batch(&batch).await?;
+        let expected = crate::DialogMembership {
+            status: "left".to_owned(),
+            is_member: Some(false),
+            last_left_at: Some(left_at),
+        };
+        assert_eq!(
+            members.dialog_membership(chat_id, user_id).await?.as_ref(),
+            Some(&expected)
+        );
+        store.flush_staged_projections(bot_id, 100).await?;
+        assert_eq!(
+            members.dialog_membership(chat_id, user_id).await?.as_ref(),
+            Some(&expected)
+        );
+        batch.members[0].last_left_at = Some(left_at - Duration::minutes(1));
+        store.apply_projection_batch(&batch).await?;
+        members.upsert_chat_member(&batch.members[0].state).await?;
+        assert_eq!(
+            members.dialog_membership(chat_id, user_id).await?.as_ref(),
+            Some(&expected)
+        );
+        batch.members[0].last_left_at = Some(left_at + Duration::seconds(1));
+        store.apply_projection_batch(&batch).await?;
+        assert_eq!(
+            members
+                .dialog_membership(chat_id, user_id)
+                .await?
+                .and_then(|row| row.last_left_at),
+            batch.members[0].last_left_at
+        );
+        sqlx::query("DELETE FROM telegram_chat_departures WHERE chat_id = $1 AND user_id = $2")
+            .bind(chat_id)
+            .bind(user_id)
+            .execute(&pool)
+            .await?;
+        cleanup(&pool, bot_id, user_id, chat_id, &file).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2125,6 +2218,7 @@ mod tests {
                 ),
             }],
             members: vec![TelegramChatMemberProjection {
+                last_left_at: None,
                 version,
                 state: ChatMemberUpsert {
                     chat_id,

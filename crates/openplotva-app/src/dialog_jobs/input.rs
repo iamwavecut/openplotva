@@ -26,9 +26,9 @@ use openplotva_dialog::{
 use openplotva_memory::{CARD_STATUS_COMPETING, format_context as format_memory_context};
 use openplotva_shield::{Options as ShieldOptions, SearchRequest as ShieldSearchRequest};
 use openplotva_storage::{
-    DialogMemoryChatMeta, HistoryMessagePosition, PostgresChatMemberStore,
-    PostgresChatSettingsStore, PostgresHistoryStore, PostgresMemoryStore, PostgresShieldStore,
-    PostgresVirtualMessageStore,
+    CHAT_MEMBER_STATUS_KICKED, CHAT_MEMBER_STATUS_LEFT, DialogMembership, DialogMemoryChatMeta,
+    HistoryMessagePosition, PostgresChatMemberStore, PostgresChatSettingsStore,
+    PostgresHistoryStore, PostgresMemoryStore, PostgresShieldStore, PostgresVirtualMessageStore,
 };
 use openplotva_taskman::DialogJobParams;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -445,7 +445,7 @@ impl PostgresDialogInputMaterializer {
     ) -> Result<DialogInput, DialogInputMaterializationError> {
         let settings = self.load_settings(params.chat_id).await;
         let chat = self.load_chat(params.chat_id).await;
-        self.ensure_trigger_sender_is_member(params, chat.as_ref())
+        self.check_trigger_sender_membership(params, chat.as_ref(), trigger_at)
             .await?;
         let user = self.load_user(params.user_id).await;
         let history = self.load_history(params, trigger_at, now).await?;
@@ -486,10 +486,11 @@ impl PostgresDialogInputMaterializer {
         Ok(input)
     }
 
-    async fn ensure_trigger_sender_is_member(
+    async fn check_trigger_sender_membership(
         &self,
         params: &DialogJobParams,
         chat: Option<&openplotva_core::ChatState>,
+        trigger_at: OffsetDateTime,
     ) -> Result<(), DialogInputMaterializationError> {
         let group_chat =
             chat.is_some_and(|chat| matches!(chat.chat_type.trim(), "group" | "supergroup"));
@@ -499,7 +500,7 @@ impl PostgresDialogInputMaterializer {
         }
         let member = self
             .members
-            .get_chat_member(params.chat_id, params.user_id)
+            .dialog_membership(params.chat_id, params.user_id)
             .await
             .map_err(|error| DialogInputMaterializationError::History {
                 message: format!(
@@ -507,8 +508,7 @@ impl PostgresDialogInputMaterializer {
                     params.chat_id, params.user_id
                 ),
             })?;
-        let inactive = member.as_ref().is_some_and(stored_member_is_inactive);
-        if inactive {
+        if membership_blocks_trigger(member.as_ref(), trigger_at) {
             return Err(DialogInputMaterializationError::SenderNotMember {
                 chat_id: params.chat_id,
                 user_id: params.user_id,
@@ -1607,8 +1607,22 @@ fn non_zero_i64(value: i64) -> Option<i64> {
     (value != 0).then_some(value)
 }
 
-fn stored_member_is_inactive(member: &openplotva_storage::ChatMemberRecord) -> bool {
-    member.is_member == Some(false) || matches!(member.status.as_str(), "left" | "kicked")
+fn membership_blocks_trigger(
+    member: Option<&DialogMembership>,
+    trigger_at: OffsetDateTime,
+) -> bool {
+    let Some(member) = member else {
+        return false;
+    };
+    match member.status.as_str() {
+        CHAT_MEMBER_STATUS_KICKED => true,
+        // A non-member can comment in a discussion group. Only an explicit
+        // departure after the triggering message cancels a pending reply.
+        CHAT_MEMBER_STATUS_LEFT => member
+            .last_left_at
+            .is_some_and(|left_at| left_at > trigger_at),
+        _ => member.is_member == Some(false),
+    }
 }
 
 #[cfg(test)]
@@ -1709,25 +1723,53 @@ mod context_artifact_tests {
     }
 
     #[test]
-    fn membership_gate_distinguishes_unknown_restricted_and_departed_users() {
-        let member = |status: &str, is_member| openplotva_storage::ChatMemberRecord {
-            status: status.to_owned(),
-            is_member,
-            ..openplotva_storage::ChatMemberRecord::default()
-        };
+    fn left_only_cancels_messages_predating_the_departure() {
+        let trigger = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        for (offset_secs, blocked) in [
+            (None, false),
+            (Some(-1), false),
+            (Some(0), false),
+            (Some(1), true),
+        ] {
+            for is_member in [Some(false), None] {
+                let member = DialogMembership {
+                    status: "left".to_owned(),
+                    is_member,
+                    last_left_at: offset_secs
+                        .map(|seconds| trigger + time::Duration::seconds(seconds)),
+                };
+                assert_eq!(
+                    membership_blocks_trigger(Some(&member), trigger),
+                    blocked,
+                    "offset_secs={offset_secs:?}, is_member={is_member:?}"
+                );
+            }
+        }
+    }
 
-        assert!(!stored_member_is_inactive(&member("member", None)));
-        assert!(!stored_member_is_inactive(&member("member", Some(true))));
-        assert!(!stored_member_is_inactive(&member(
-            "restricted",
-            Some(true)
-        )));
-        assert!(stored_member_is_inactive(&member(
-            "restricted",
-            Some(false)
-        )));
-        assert!(stored_member_is_inactive(&member("left", None)));
-        assert!(stored_member_is_inactive(&member("kicked", Some(false))));
+    #[test]
+    fn membership_gate_preserves_bans_restrictions_and_unknown_senders() {
+        let trigger = OffsetDateTime::UNIX_EPOCH;
+        assert!(!membership_blocks_trigger(None, trigger));
+        for (status, is_member, blocked) in [
+            ("member", None, false),
+            ("member", Some(true), false),
+            ("restricted", Some(true), false),
+            ("restricted", Some(false), true),
+            ("kicked", None, true),
+            ("kicked", Some(false), true),
+        ] {
+            let member = DialogMembership {
+                status: status.to_owned(),
+                is_member,
+                last_left_at: Some(trigger + time::Duration::seconds(1)),
+            };
+            assert_eq!(
+                membership_blocks_trigger(Some(&member), trigger),
+                blocked,
+                "{status} {is_member:?}"
+            );
+        }
     }
 
     #[test]

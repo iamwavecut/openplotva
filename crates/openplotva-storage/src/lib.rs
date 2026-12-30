@@ -3819,6 +3819,14 @@ pub struct ChatGameTopRow {
     pub last_win_at: Option<OffsetDateTime>,
 }
 
+/// Current sender state and the last Telegram departure event for a queued dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DialogMembership {
+    pub status: String,
+    pub is_member: Option<bool>,
+    pub last_left_at: Option<OffsetDateTime>,
+}
+
 impl PostgresChatMemberStore {
     /// Build a chat-member store on an existing Postgres pool.
     pub fn new(pool: PgPool) -> Self {
@@ -3828,6 +3836,31 @@ impl PostgresChatMemberStore {
     /// Access the underlying Postgres pool.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub async fn dialog_membership(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> Result<Option<DialogMembership>, StorageError> {
+        let row = sqlx::query(
+            r#"SELECT status, is_member, last_left_at
+               FROM telegram_chat_members_effective
+               LEFT JOIN telegram_chat_departures USING (chat_id, user_id)
+               WHERE chat_id = $1 AND user_id = $2"#,
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(DialogMembership {
+                status: row.try_get("status")?,
+                is_member: row.try_get("is_member")?,
+                last_left_at: row.try_get("last_left_at")?,
+            })
+        })
+        .transpose()
     }
 
     pub async fn get_chat_member(
@@ -3901,6 +3934,10 @@ impl PostgresChatMemberStore {
         &self,
         cutoff: OffsetDateTime,
     ) -> Result<u64, StorageError> {
+        sqlx::query("DELETE FROM telegram_chat_departures WHERE last_left_at < $1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
         let result = sqlx::query(SQL_DELETE_STALE_INACTIVE_CHAT_MEMBERS)
             .bind(cutoff)
             .execute(&self.pool)
